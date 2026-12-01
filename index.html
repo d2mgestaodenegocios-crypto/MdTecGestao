@@ -212,12 +212,13 @@ var FERIADOS_BR=["01/01","21/04","01/05","07/09","12/10","02/11","15/11","25/12"
 // window.__diaFechadoIso(iso) é definido pelo app e devolve o motivo se o dia estiver FECHADO no calendário de
 // ⚙️ Configurações (fim de semana, feriados nacionais, recesso, escritório fechado) ou null se for dia de trabalho.
 // Sem ele (antes de carregar), vale a regra antiga: sábado, domingo e a lista fixa de feriados.
-function calcVencimento(dia,mm,yyyy){
-  var d=new Date(parseInt(yyyy),parseInt(mm)-1,parseInt(dia));var t=0;
-  while(t<40){var dow=d.getDay();var k=("0"+d.getDate()).slice(-2)+"/"+("0"+(d.getMonth()+1)).slice(-2);
+// regra (opcional): "antecipar" (padrão: dia útil anterior) | "adiar" (próximo dia útil) | "manter" (não mexe)
+function calcVencimento(dia,mm,yyyy,regra){
+  var d=new Date(parseInt(yyyy),parseInt(mm)-1,parseInt(dia));var t=0;var passo=(regra==="adiar")?1:-1;
+  while(t<40&&regra!=="manter"){var dow=d.getDay();var k=("0"+d.getDate()).slice(-2)+"/"+("0"+(d.getMonth()+1)).slice(-2);
   var iso=d.getFullYear()+"-"+("0"+(d.getMonth()+1)).slice(-2)+"-"+("0"+d.getDate()).slice(-2);
   var fechado=(typeof window.__diaFechadoIso==="function")?!!window.__diaFechadoIso(iso):(dow===0||dow===6||FERIADOS_BR.indexOf(k)>=0);
-  if(fechado){d.setDate(d.getDate()-1);t++;}else break;}
+  if(fechado){d.setDate(d.getDate()+passo);t++;}else break;}
   return("0"+d.getDate()).slice(-2)+"/"+("0"+(d.getMonth()+1)).slice(-2)+"/"+d.getFullYear();
 }
 </script>
@@ -2299,21 +2300,21 @@ const modkMesNome=(m)=>{const p=String(m||"").split("/");return p.length===2?(MO
 // competência de trabalho = mês anterior (igual ao “atual” da Tributário/Folha: em novembro trabalha-se outubro)
 const modkCompAtual=()=>{const h=new Date();const d=new Date(h.getFullYear(),h.getMonth()-1,1);return String(d.getMonth()+1).padStart(2,"0")+"/"+d.getFullYear();};
 const modkBrIso=(br)=>{const p=String(br||"").split("/");return p.length===3?p[2]+"-"+p[1].padStart(2,"0")+"-"+p[0].padStart(2,"0"):"";};
-function modkPrazoGeral(p,mes,storage){
+function modkPrazoGeral(p,mes,storage,regra){
   const pz=p.prazos||{};
-  if(pz[mes]){const g=String(pz[mes]).split("/");if(g.length===3)return _calcV(g[0].padStart(2,"0"),g[1].padStart(2,"0"),g[2]);return pz[mes];} // contábil sempre antecipa
+  if(pz[mes]){const g=String(pz[mes]).split("/");if(g.length===3)return _calcV(g[0].padStart(2,"0"),g[1].padStart(2,"0"),g[2],regra);return pz[mes];} // contábil sempre antecipa
   let dia=pz.__diaPadrao||"";if(!dia){try{dia=localStorage.getItem(storage+"_dia")||"";}catch(e){}}
   const pts=mes.split("/");let mm=parseInt(pts[0])+1,yy=parseInt(pts[1]);if(mm>12){mm=1;yy++;}
-  return _calcV(String(parseInt(dia)||15).padStart(2,"0"),String(mm).padStart(2,"0"),String(yy));
+  return _calcV(String(parseInt(dia)||15).padStart(2,"0"),String(mm).padStart(2,"0"),String(yy),regra);
 }
-function modkPrazoCol(p,mes,colKey,storage){
-  const geral=modkPrazoGeral(p,mes,storage);
+function modkPrazoCol(p,mes,colKey,storage,regra){
+  const geral=modkPrazoGeral(p,mes,storage,regra);
   const dia=(p.prazos||{})["COL_"+colKey+"_dia"];
   if(!dia)return modkBrIso(geral);
   const g=geral.split("/");
   // fim de semana/feriado → ANTECIPA para o dia útil anterior (contábil sempre antecipa), igual à coluna no módulo
   const ult=new Date(parseInt(g[2]),parseInt(g[1]),0).getDate();
-  return modkBrIso(_calcV(String(Math.min(parseInt(dia)||1,ult)).padStart(2,"0"),g[1],g[2]));
+  return modkBrIso(_calcV(String(Math.min(parseInt(dia)||1,ult)).padStart(2,"0"),g[1],g[2],regra));
 }
 const modkNrm=(s)=>String(s||"").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g,"").replace(/[^a-z0-9]+/g," ").trim();
 function modkEmpresaSistema(emp,companies){
@@ -2385,7 +2386,7 @@ function modkAplicar(data,payloads,inativas,alvo){
     const r=t._modRef;if(!r||t._modOk||t.status==="done"||t.status==="archived")return t;
     const suf=" · "+modkMesNome(r.mes);if(typeof t.title==="string"&&t.title.endsWith(suf)){mudou=true;t={...t,title:t.title.slice(0,-suf.length)};}
     const p=payloads[r.row];if(!p)return t;
-    const M=MODK_MODULOS.find(x=>x.row===r.row);const nd=modkPrazoCol(p,r.mes,r.col,M?M.storage:"");
+    const M=MODK_MODULOS.find(x=>x.row===r.row);const nd=modkPrazoCol(p,r.mes,r.col,M?M.storage:"",t._fechadoRegra);
     if(!nd)return t;
     const auto=!t._modDue||t._modDue===t.dueDate;
     if(auto&&(t.dueDate!==nd||t._modDue!==nd)){mudou=true;return{...t,dueDate:nd,_modDue:nd};}
@@ -3943,6 +3944,15 @@ function TaskForm({data,task,defStatus="todo",onSave,onClose,onDelete,lockInfo,o
         </label>}
         {f._recDataOrig&&f._recDataOrig!==f.dueDate&&<div style={{marginTop:6,fontSize:11.5,color:"#b45309",fontWeight:700}}>{f.dueDate<f._recDataOrig?"⏪ Antecipada":"⏩ Adiada"} de {rotCurta(f._recDataOrig)} ({diaFechado(f._recDataOrig,data.diasFechados)||"dia fechado"})</div>}
         <div style={{marginTop:6,fontSize:10.5,color:"var(--text4)"}}>Os dias fechados ficam em ⚙️ Configurações → calendário. Sábado e domingo da própria série não mudam.</div>
+      </div>}
+      {!((f._recGroup&&!f._serviceId)||f.recurrence)&&<div style={{marginTop:-4,marginBottom:12,padding:"9px 12px",borderRadius:10,border:"1px solid #e0e7ff",background:"var(--bg3)"}}>
+        <div style={{fontSize:11.5,fontWeight:800,color:"#4338ca",marginBottom:6}}>📅 Se a data limite cair em dia fechado (fim de semana, feriado, recesso)</div>
+        <div style={{display:"flex",gap:6,flexWrap:"wrap"}}>
+          {[["","Padrão"+(f._serviceId?" (antecipar)":" (manter)")],["antecipar","⏪ Antecipar (dia útil antes)"],["adiar","⏩ Adiar (próximo dia útil)"],["manter","Manter no dia"]].map(([k,l])=>{const on=(f._fechadoRegra||"")===k;return(
+            <button key={k||"padrao"} type="button" disabled={blocked} onClick={()=>set("_fechadoRegra",k)} style={{border:"1.5px solid "+(on?"#6366f1":"var(--border2)"),background:on?"#eef2ff":"var(--bg2)",color:on?"#4338ca":"var(--text3)",borderRadius:8,padding:"5px 10px",fontSize:12,fontWeight:800,cursor:blocked?"default":"pointer",fontFamily:"inherit"}}>{on?"● ":""}{l}</button>);})}
+        </div>
+        {f._recDataOrig&&f._recDataOrig!==f.dueDate&&<div style={{marginTop:6,fontSize:11.5,color:"#b45309",fontWeight:700}}>{f.dueDate<f._recDataOrig?"⏪ Antecipada":"⏩ Adiada"} de {rotCurta(f._recDataOrig)} ({diaFechado(f._recDataOrig,data.diasFechados)||"dia fechado"})</div>}
+        <div style={{marginTop:6,fontSize:10.5,color:"var(--text4)"}}>Vale para datas de hoje em diante. Os dias fechados ficam em ⚙️ Configurações → calendário.</div>
       </div>}
 
       <Fld label={`Responsáveis (máx. 2)${(f.assignees||[]).length>=2?" · limite":""}`}>
@@ -12393,14 +12403,25 @@ function svcAjustarFechados(data){
   const marc=data.diasFechados||{};const hoje=todayStr();
   let mudou=false;
   const tarefas=(data.tasks||[]).map(t=>{
-    if(!t._serviceId||t.status!=="todo"||!/^\d{4}-\d{2}-\d{2}$/.test(String(t.dueDate||"")))return t;
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(String(t.dueDate||"")))return t;
+    if(t._modRef)return t;                    // cards dos módulos: o cálculo do módulo já usa a regra da tarefa
+    if(t._recGroup&&!t._serviceId)return t;   // séries recorrentes comuns têm a própria regra (_recFeriado)
+    const explicita=t._fechadoRegra==="antecipar"||t._fechadoRegra==="adiar"||t._fechadoRegra==="manter"?t._fechadoRegra:"";
+    const regra=explicita||(t._serviceId?"antecipar":"manter");
+    if(t.status==="done"||t.status==="archived")return t;
+    if(!explicita&&t.status!=="todo")return t; // padrão dos serviços: só mexe em "A Fazer"
     const orig=t._recDataOrig||t.dueDate;
     if(!/^\d{4}-\d{2}-\d{2}$/.test(orig)||orig<hoje)return t;
     let alvo=orig;
-    if(diaFechado(orig,marc)){
-      let d=rotSomar(orig,-1);for(let i=0;i<40&&diaFechado(d,marc);i++)d=rotSomar(d,-1);
-      if(d<hoje){d=hoje;for(let i=0;i<40&&diaFechado(d,marc);i++)d=rotSomar(d,1);} // não antecipa para o passado
-      alvo=d;
+    if(regra!=="manter"&&diaFechado(orig,marc)){
+      if(regra==="adiar"){
+        let d=rotSomar(orig,1);for(let i=0;i<40&&diaFechado(d,marc);i++)d=rotSomar(d,1);
+        alvo=d;
+      }else{
+        let d=rotSomar(orig,-1);for(let i=0;i<40&&diaFechado(d,marc);i++)d=rotSomar(d,-1);
+        if(d<hoje){d=hoje;for(let i=0;i<40&&diaFechado(d,marc);i++)d=rotSomar(d,1);} // não antecipa para o passado
+        alvo=d;
+      }
     }
     const novaOrig=alvo===orig?null:orig;
     if(t.dueDate===alvo&&(t._recDataOrig||null)===novaOrig)return t;
@@ -16921,7 +16942,7 @@ function FiscalTributarioPage({toast,data}){
 /* calcVencimento and broadcastSync are in window scope         */
 
 /* ── Smart vencimento helper (Babel scope reference) ────────── */
-const _calcV=(dia,mm,yyyy)=>typeof calcVencimento==="function"?calcVencimento(dia,mm,yyyy):dia+"/"+mm+"/"+yyyy;
+const _calcV=(dia,mm,yyyy,regra)=>typeof calcVencimento==="function"?calcVencimento(dia,mm,yyyy,regra):dia+"/"+mm+"/"+yyyy;
 
 /* =====================================================================
    CONTABIL MODULES DASHBOARD WIDGET

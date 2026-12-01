@@ -209,10 +209,15 @@ var _bc=typeof BroadcastChannel!=="undefined"?new BroadcastChannel("mdtec_sync")
 var _tabId=Math.random().toString(36).slice(2); // unique per tab/session
 function broadcastSync(rowId){if(_bc)_bc.postMessage({rowId:rowId,ts:Date.now(),tabId:_tabId});}
 var FERIADOS_BR=["01/01","21/04","01/05","07/09","12/10","02/11","15/11","25/12"];
+// window.__diaFechadoIso(iso) é definido pelo app e devolve o motivo se o dia estiver FECHADO no calendário de
+// ⚙️ Configurações (fim de semana, feriados nacionais, recesso, escritório fechado) ou null se for dia de trabalho.
+// Sem ele (antes de carregar), vale a regra antiga: sábado, domingo e a lista fixa de feriados.
 function calcVencimento(dia,mm,yyyy){
   var d=new Date(parseInt(yyyy),parseInt(mm)-1,parseInt(dia));var t=0;
-  while(t<15){var dow=d.getDay();var k=("0"+d.getDate()).slice(-2)+"/"+("0"+(d.getMonth()+1)).slice(-2);
-  if(dow===0||dow===6||FERIADOS_BR.indexOf(k)>=0){d.setDate(d.getDate()-1);t++;}else break;}
+  while(t<40){var dow=d.getDay();var k=("0"+d.getDate()).slice(-2)+"/"+("0"+(d.getMonth()+1)).slice(-2);
+  var iso=d.getFullYear()+"-"+("0"+(d.getMonth()+1)).slice(-2)+"-"+("0"+d.getDate()).slice(-2);
+  var fechado=(typeof window.__diaFechadoIso==="function")?!!window.__diaFechadoIso(iso):(dow===0||dow===6||FERIADOS_BR.indexOf(k)>=0);
+  if(fechado){d.setDate(d.getDate()-1);t++;}else break;}
   return("0"+d.getDate()).slice(-2)+"/"+("0"+(d.getMonth()+1)).slice(-2)+"/"+d.getFullYear();
 }
 </script>
@@ -12576,6 +12581,8 @@ function App(){
   const [data,setData,synced] = useSharedData();
   // séries recorrentes sempre com as próximas semanas criadas (+ modelos Seg/Qua/Sex, Sexta e Dias úteis)
   const dataRecRef=useRef(data);dataRecRef.current=data;
+  // calendário de dias fechados para o cálculo de vencimentos (Tributário/Folha/Contábil e seus cards no Kanban)
+  window.__diaFechadoIso=(iso)=>diaFechado(iso,(dataRecRef.current&&dataRecRef.current.diasFechados)||{});
   useEffect(()=>{
     if(!synced)return;
     const rodar=()=>{

@@ -12380,6 +12380,30 @@ function recAlvoFeriado(orig,regra,marc,hoje){
 }
 // fim da série: vale o último que alguém definiu (_recAteEm mais recente)
 function recFimSerie(lista){let r=null;lista.forEach(t=>{if(t._recAteEm&&(!r||t._recAteEm>r._recAteEm))r=t;});return r?(r._recAte||""):"";}
+// Tarefas de SERVIÇOS (Grupos e Empresas: Tributário, Folha, Contábil…) que caem em dia FECHADO
+// (sábado, domingo, feriado, recesso, escritório fechado — conforme ⚙️ Configurações → calendário)
+// ANTECIPAM para o dia útil anterior. A data original fica em _recDataOrig ("⏪ antecipada de sáb 05/12").
+// Só mexe em tarefas "A Fazer" cuja data original é hoje ou futura. Se o dia for reaberto no calendário, volta ao original.
+function svcAjustarFechados(data){
+  const marc=data.diasFechados||{};const hoje=todayStr();
+  let mudou=false;
+  const tarefas=(data.tasks||[]).map(t=>{
+    if(!t._serviceId||t.status!=="todo"||!/^\d{4}-\d{2}-\d{2}$/.test(String(t.dueDate||"")))return t;
+    const orig=t._recDataOrig||t.dueDate;
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(orig)||orig<hoje)return t;
+    let alvo=orig;
+    if(diaFechado(orig,marc)){
+      let d=rotSomar(orig,-1);for(let i=0;i<40&&diaFechado(d,marc);i++)d=rotSomar(d,-1);
+      if(d<hoje){d=hoje;for(let i=0;i<40&&diaFechado(d,marc);i++)d=rotSomar(d,1);} // não antecipa para o passado
+      alvo=d;
+    }
+    const novaOrig=alvo===orig?null:orig;
+    if(t.dueDate===alvo&&(t._recDataOrig||null)===novaOrig)return t;
+    mudou=true;
+    return{...t,dueDate:alvo,_recDataOrig:novaOrig};
+  });
+  return mudou?{...data,tasks:tarefas}:null;
+}
 function recAjustarFeriados(data){
   const marc=data.diasFechados||{};const hoje=todayStr();
   const supr={...(data.recSuprimidas||{})};let mudouSupr=false;
@@ -12562,7 +12586,8 @@ function App(){
       const copiasPresas=d0.tasks.some(t=>t._recGroup&&/\(cópia\)\s*$/.test(t.title||""));
       const histCopiado=recLimparHistCopiado(d0.tasks);
       const ajFer=recAjustarFeriados(d0);
-      if(!faltamPresets.length&&!novas.length&&!copiasPresas&&!histCopiado&&!ajFer)return;
+      const ajSvc=svcAjustarFechados(d0);
+      if(!faltamPresets.length&&!novas.length&&!copiasPresas&&!histCopiado&&!ajFer&&!ajSvc)return;
       setData(d=>{
         let nd=d;
         const fp=REC_PRESETS_EXTRA.filter(p=>!(nd.recurrences||[]).some(r=>r.id===p.id||sig(r)===sig(p)));
@@ -12575,6 +12600,7 @@ function App(){
         const add=recRenovarSeries(nd).filter(t=>!ids.has(t.id)&&!chaves.has(t._recGroup+"|"+t.dueDate));
         if(add.length)nd={...nd,tasks:[...nd.tasks,...add]};
         nd=recAjustarFeriados(nd)||nd;
+        nd=svcAjustarFechados(nd)||nd; // serviços (Tributário/Folha/Contábil) em dia fechado antecipam
         return nd;
       });
     };

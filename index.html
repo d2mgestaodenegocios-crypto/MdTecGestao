@@ -3095,7 +3095,13 @@ const iSt=(focused)=>({padding:"8px 12px",borderRadius:9,fontSize:13,border:`2px
 
 function Inp({label,value,onChange,placeholder,type="text",hint,disabled}){
   const [f,sf]=useState(false);
-  return<Fld label={label} hint={hint}><input type={type} value={value} onChange={e=>onChange(e.target.value)} placeholder={placeholder} disabled={disabled} onFocus={()=>sf(true)} onBlur={()=>sf(false)} style={{...iSt(f),opacity:disabled?.6:1}}/></Fld>;
+  // Campo de data: o navegador aceita ano com 5/6 dígitos (ex.: 22026), o que quebrava o cartão no Kanban.
+  // Ao sair do campo, se o ano for inválido, volta para a última data válida (ou limpa).
+  const ultOk=useRef("");
+  const dataOk=(v)=>/^(19|20|21)\d\d-\d{2}-\d{2}$/.test(String(v||""));
+  if(type==="date"&&dataOk(value))ultOk.current=value;
+  const aoSair=()=>{sf(false);if(type==="date"&&value&&!dataOk(value))onChange(ultOk.current||"");};
+  return<Fld label={label} hint={hint}><input type={type} value={value} onChange={e=>onChange(e.target.value)} placeholder={placeholder} disabled={disabled} min={type==="date"?"1990-01-01":undefined} max={type==="date"?"2199-12-31":undefined} onFocus={()=>sf(true)} onBlur={aoSair} style={{...iSt(f),opacity:disabled?.6:1}}/></Fld>;
 }
 
 function Txt({label,value,onChange,placeholder,rows=3,disabled}){

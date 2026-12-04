@@ -1460,7 +1460,10 @@ function useSharedData() {
   // Aplica dados vindos do servidor (realtime / verificação periódica) SEM perder o que estou editando
   function aplicarRemoto(raw) {
     if (!raw) return;
-    if (raw._savedAt && raw._savedAt === lastKnownTs.current) return;   // já incorporado (inclui o eco do meu save)
+    // já incorporado (inclui o eco do meu save) OU versão MAIS ANTIGA que chegou atrasada pelo tempo real:
+    // aplicar uma versão antiga desfazia na tela a mudança recém-salva (tarefa "voltava" de etapa).
+    // _savedAt só cresce (gravarMesclado garante), então dá para comparar.
+    if (raw._savedAt && Number(raw._savedAt) <= Number(lastKnownTs.current || 0)) return;
     const p = preencherPadroes(raw);
     const base = baseRef.current;
     baseRef.current = p;
@@ -1498,7 +1501,7 @@ function useSharedData() {
       try {
         const { data: r } = await sb.from("app_data").select("ts:payload->>_savedAt").eq("id", 1).maybeSingle();
         const ts = Number(r?.ts || 0);
-        if (ts && ts !== lastKnownTs.current && ts !== myLastSave.current) {
+        if (ts && ts > Number(lastKnownTs.current || 0)) {
           const { data: full } = await sb.from("app_data").select("payload").eq("id", 1).maybeSingle();
           if (full?.payload) aplicarRemoto(full.payload);
         }
@@ -2099,8 +2102,9 @@ function rotEmpresaDaConta(conta,companies){
   if(conta.clienteId&&(companies||[]).some(c=>c.id===conta.clienteId))return conta.clienteId;
   const n=rotNrm(conta.nome);if(!n)return null;
   const exato=(companies||[]).find(c=>rotNrm(c.name)===n);if(exato)return exato.id;
-  const parte=(companies||[]).find(c=>{const cn=rotNrm(c.name);return cn&&(cn.includes(n)||n.includes(cn));});
-  return parte?parte.id:null;
+  // nome parecido: só liga se houver UMA empresa candidata (antes pegava a primeira e ligava a conta à empresa errada)
+  const partes=(companies||[]).filter(c=>{const cn=rotNrm(c.name);return cn&&cn.length>=4&&n.length>=4&&(cn.includes(n)||n.includes(cn));});
+  return partes.length===1?partes[0].id:null;
 }
 function rotConfig(data){
   const c=data.rotinaPostagens||{};
@@ -2191,7 +2195,8 @@ function useIgResumo(ativo){
     };
     buscar();const iv=setInterval(buscar,60000);
     const f=()=>buscar();window.addEventListener("mdtec-ig-mudou",f);
-    return()=>{vivo=false;clearInterval(iv);window.removeEventListener("mdtec-ig-mudou",f);};
+    const vis=()=>{if(document.visibilityState==="visible")buscar();};document.addEventListener("visibilitychange",vis);
+    return()=>{vivo=false;clearInterval(iv);window.removeEventListener("mdtec-ig-mudou",f);document.removeEventListener("visibilitychange",vis);};
   },[ativo]);
   return ig;
 }
@@ -4698,7 +4703,9 @@ function KanbanView({data,onEdit,onDelete,onAdd,onDuplicate,onComplete,onStatusC
     setWaTel(c?.whatsapp||"");
   },[waOpen,waPessoa,waPeriodo]); // eslint-disable-line react-hooks/exhaustive-deps
   const [dragging,setDragging]=useState(null);   // {task, x, y, offX, offY}
-  const [dragOver,setDragOver]=useState(null);   // colId
+  const [dragOver,setDragOverSt]=useState(null);   // colId
+  const dragOverRef=useRef(null); // valor sempre atual: soltar rápido não perde a coluna (antes o card "não mudava")
+  const setDragOver=(v)=>{dragOverRef.current=v;setDragOverSt(v);};
   const ghostRef=useRef(null);
   const colRefs=useRef({});
   const today=todayStr();
@@ -4745,7 +4752,8 @@ function KanbanView({data,onEdit,onDelete,onAdd,onDuplicate,onComplete,onStatusC
       setDragOver(hit);
     };
     const onUp=()=>{
-      if(dragOver&&dragging.task.status!==dragOver) onStatusChange(dragging.task.id,dragOver);
+      const alvo=dragOverRef.current;
+      if(alvo&&dragging.task.status!==alvo) onStatusChange(dragging.task.id,alvo);
       setDragging(null);setDragOver(null);
       document.body.style.userSelect="";
       document.body.style.cursor="";
@@ -8192,15 +8200,25 @@ function ChatWidget({data,setData,currentUser,currentUserId,myCollab,unreadCount
    PAINEL DE RECORRÊNCIAS */
 function PainelRecorrencias({data,setData,onEdit,toast}){
   const [filter,setFilter]=useState("all"); // "all"|"active"|"paused"
+  const [busca,setBusca]=useState("");
+  const [fEmp,setFEmp]=useState("");
+  const [fResp,setFResp]=useState("");
+  const [aberto,setAberto]=useState({}); // grupo → lista completa de ocorrências aberta
   const today=todayStr();
 
-  // Agrupar tarefas por _recGroup e descobrir metadados
+  // Agrupar tarefas por _recGroup e descobrir metadados.
+  // Também entram: a rotina automática "📸 Programar postagens" (Marketing) e tarefas que têm
+  // recorrência marcada mas cuja série nunca foi criada — antes nenhuma das duas aparecia aqui.
   const groups=useMemo(()=>{
     const map={};
     data.tasks.forEach(t=>{
-      if(!t._recGroup||t._recJuntada) return;
-      if(!map[t._recGroup]) map[t._recGroup]={id:t._recGroup,tasks:[],title:t.title,company:t.company,sector:t.sector,recurrenceId:t._recurrenceId||null,serviceId:t._serviceId||null};
-      map[t._recGroup].tasks.push(t);
+      if(t._recJuntada) return;
+      let key=t._recGroup,tipo="serie";
+      if(!key&&t._rotinaIG){key="__rotinaIG";tipo="rotina";}
+      else if(!key&&t.recurrence&&t.status!=="archived"){key="__semserie_"+t.id;tipo="naoIniciada";}
+      if(!key) return;
+      if(!map[key]) map[key]={id:key,tipo,tasks:[],title:tipo==="rotina"?"📸 Programar postagens do Marketing":t.title,company:t.company,sector:t.sector,recurrenceId:tipo==="naoIniciada"?t.recurrence:(t._recurrenceId||null),serviceId:t._serviceId||null};
+      map[key].tasks.push(t);
     });
     return Object.values(map).map(g=>{
       const active=g.tasks.filter(t=>t.status!=="archived"&&t.status!=="done");
@@ -8212,16 +8230,30 @@ function PainelRecorrencias({data,setData,onEdit,toast}){
       const rec=g.recurrenceId?data.recurrences.find(r=>r.id===g.recurrenceId):null;
       const svc=g.serviceId?data.services.find(s=>s.id===g.serviceId):null;
       const co=data.companies.find(c=>c.id===g.company);
-      const paused=g.tasks.every(t=>t.status==="archived"||t.status==="done")||(active.length===0&&done.length>0);
-      return {...g,active,done,archived,future,overdue,nextDue,rec,svc,co,paused,totalTasks:g.tasks.length};
-    }).sort((a,b)=>(a.nextDue||"9999").localeCompare(b.nextDue||"9999"));
+      const paused=g.tipo==="rotina"?false:(g.tasks.every(t=>t.status==="archived"||t.status==="done")||(active.length===0&&done.length>0));
+      const resp=[...new Set(g.tasks.flatMap(t=>toArr(t.assignees)))];
+      const empresas=[...new Set(g.tasks.flatMap(t=>taskCompanies(t)))];
+      return {...g,active,done,archived,future,overdue,nextDue,rec,svc,co,paused,resp,empresas,totalTasks:g.tasks.length};
+    }).sort((a,b)=>(a.tipo==="naoIniciada"?"0":"1").localeCompare(b.tipo==="naoIniciada"?"0":"1")||(a.nextDue||"9999").localeCompare(b.nextDue||"9999"));
   },[data.tasks,data.recurrences,data.services,data.companies,today]);
 
+  const nomeColab=(id)=>(data.collaborators||[]).find(c=>c.id===id)?.name||"";
+  const nomeEmp=(id)=>(data.companies||[]).find(c=>c.id===id)?.name||"";
+  const nrm=(x)=>String(x||"").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g,"");
   const filtered=groups.filter(g=>{
-    if(filter==="active") return !g.paused&&g.active.length>0;
-    if(filter==="paused") return g.paused;
+    if(filter==="active"&&!(!g.paused&&g.active.length>0)) return false;
+    if(filter==="paused"&&!g.paused) return false;
+    if(filter==="atraso"&&!g.overdue.length) return false;
+    if(fEmp&&!g.empresas.includes(fEmp)) return false;
+    if(fResp&&!g.resp.includes(fResp)) return false;
+    if(busca.trim()){
+      const q=nrm(busca.trim());
+      const txt=nrm([g.title,g.rec?.name,g.svc?.name,...g.empresas.map(nomeEmp),...g.resp.map(nomeColab),...g.tasks.map(t=>t.title)].join(" "));
+      if(!q.split(/\s+/).every(p=>txt.includes(p))) return false;
+    }
     return true;
   });
+  const fSel={padding:"6px 10px",borderRadius:9,border:"1.5px solid var(--border2,#e2e8f0)",fontSize:12.5,fontFamily:"inherit",background:"var(--bg2)",color:"var(--text)",maxWidth:220};
 
   const archiveGroup=(grpId)=>{
     if(!window.confirm("Arquivar todas as tarefas futuras desta série?")) return;
@@ -8247,7 +8279,12 @@ function PainelRecorrencias({data,setData,onEdit,toast}){
 
       {/* Filtros */}
       <div style={{display:"flex",gap:6,marginBottom:18,flexWrap:"wrap"}}>
-        {[["all","☰ Todos"],["active","▶ Ativos"],["paused","⏸ Pausados"]].map(([v,l])=>(
+        <input value={busca} onChange={e=>setBusca(e.target.value)} placeholder="🔍 Buscar série, tarefa, empresa, responsável…" style={{...fSel,flex:"1 1 240px",maxWidth:"none"}}/>
+        <select value={fEmp} onChange={e=>setFEmp(e.target.value)} style={fSel}><option value="">🏢 Todas as empresas</option>{[...(data.companies||[])].sort((a,b)=>(a.name||"").localeCompare(b.name||"")).map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select>
+        <select value={fResp} onChange={e=>setFResp(e.target.value)} style={fSel}><option value="">👤 Todos os responsáveis</option>{(data.collaborators||[]).map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select>
+        {(busca||fEmp||fResp)&&<button onClick={()=>{setBusca("");setFEmp("");setFResp("");}} style={{...fSel,cursor:"pointer",fontWeight:700,color:"#64748b"}}>✕ Limpar</button>}
+        <div style={{flexBasis:"100%",height:0}}/>
+        {[["all","☰ Todos"],["active","▶ Ativos"],["atraso","⚠ Com atrasadas"],["paused","⏸ Pausados"]].map(([v,l])=>(
           <button key={v} onClick={()=>setFilter(v)} style={{padding:"5px 14px",borderRadius:20,border:"1.5px solid "+(filter===v?"#6366f1":"#e2e8f0"),background:filter===v?"#6366f1":"var(--bg3)",color:filter===v?"#fff":"#64748b",fontSize:12,fontWeight:700,cursor:"pointer",fontFamily:"inherit",transition:"all .15s"}}>{l}</button>
         ))}
         <span style={{fontSize:12,color:"#94a3b8",marginLeft:"auto",alignSelf:"center"}}>{filtered.length} série{filtered.length!==1?"s":""}</span>
@@ -8266,6 +8303,9 @@ function PainelRecorrencias({data,setData,onEdit,toast}){
                 <span style={{fontSize:13,fontWeight:800,color:"var(--text)"}}>{g.title}</span>
                 {g.co&&<span style={{fontSize:11,color:g.co.color,fontWeight:700,background:g.co.color+"15",padding:"1px 7px",borderRadius:10}}>{g.co.logo} {g.co.name}</span>}
                 {g.rec&&<span style={{fontSize:11,color:"#6366f1",fontWeight:700,background:"#eef2ff",padding:"1px 7px",borderRadius:10}}>↻ {g.rec.name}</span>}
+                {g.tipo==="rotina"&&<span title="Criada sozinha no dia útil antes de cada dia de postagem; os itens se marcam quando o post fica em Aprovação/Agendado" style={{fontSize:11,color:"#be185d",fontWeight:700,background:"#fdf2f8",padding:"1px 7px",borderRadius:10}}>🤖 Rotina automática (Marketing)</span>}
+                {g.tipo==="naoIniciada"&&<span title="A tarefa tem recorrência marcada, mas as próximas ocorrências nunca foram criadas. Abra e salve para ativar." style={{fontSize:11,color:"#b45309",fontWeight:800,background:"#fffbeb",padding:"1px 7px",borderRadius:10,border:"1px solid #fcd34d"}}>⚠ Série não ativada</span>}
+                {g.resp.length>0&&<span style={{fontSize:11,color:"var(--text3,#64748b)"}}>👤 {g.resp.map(nomeColab).filter(Boolean).join(", ")}</span>}
                 {g.svc&&<span style={{fontSize:11,color:"#14b8a6",fontWeight:700,background:"#f0fdfa",padding:"1px 7px",borderRadius:10}}>S {g.svc.name}</span>}
                 {g.paused&&<span style={{fontSize:10,color:"#94a3b8",fontWeight:700,background:"#f1f5f9",padding:"1px 7px",borderRadius:10}}>⏸ Pausado</span>}
               </div>
@@ -8281,8 +8321,13 @@ function PainelRecorrencias({data,setData,onEdit,toast}){
                 {(()=>{const seqEnd=g.tasks.find(t=>t._seqEnd)?._seqEnd;return seqEnd&&<span style={{fontSize:11,color:"#94a3b8"}}>até {fmtDate(seqEnd)}</span>;})()}
               </div>
               {/* Linha do tempo simplificada */}
-              {g.future.length>0&&(
-                <div style={{display:"flex",gap:4,marginTop:8,flexWrap:"wrap"}}>
+              {(g.future.length>0||g.overdue.length>0)&&(
+                <div style={{display:"flex",gap:4,marginTop:8,flexWrap:"wrap",alignItems:"center"}}>
+                  {g.overdue.sort((a,b)=>a.dueDate.localeCompare(b.dueDate)).slice(-6).map(t=>(
+                    <div key={t.id} title={`ATRASADA · ${fmtDate(t.dueDate)} — ${(STS.find(x=>x.id===t.status)||STS[0]).l} · clique para corrigir`} onClick={()=>onEdit(t)}
+                      style={{width:28,height:28,borderRadius:7,background:"#fee2e2",border:"1.5px solid #ef4444",display:"flex",alignItems:"center",justifyContent:"center",fontSize:9,fontWeight:800,color:"#b91c1c",cursor:"pointer",flexShrink:0}}>{t.dueDate?.slice(8)}</div>
+                  ))}
+                  {g.overdue.length>0&&g.future.length>0&&<span style={{width:1,height:20,background:"var(--border2,#e2e8f0)",margin:"0 3px"}}/>}
                   {g.future.slice(0,8).map(t=>{
                     const st=STS.find(x=>x.id===t.status)||STS[0];
                     return(
@@ -8296,11 +8341,28 @@ function PainelRecorrencias({data,setData,onEdit,toast}){
                   {g.future.length>8&&<div style={{width:28,height:28,borderRadius:7,background:"#f1f5f9",display:"flex",alignItems:"center",justifyContent:"center",fontSize:9,fontWeight:700,color:"#94a3b8"}}>+{g.future.length-8}</div>}
                 </div>
               )}
+              <button onClick={()=>setAberto(a=>({...a,[g.id]:!a[g.id]}))} style={{marginTop:8,border:"none",background:"none",padding:0,color:"#4f46e5",fontSize:11.5,fontWeight:800,cursor:"pointer",fontFamily:"inherit"}}>{aberto[g.id]?"▴ Fechar ocorrências":"▾ Ver todas as ocorrências ("+g.totalTasks+") para corrigir"}</button>
+              {aberto[g.id]&&(
+                <div style={{marginTop:6,border:"1px solid var(--border,#e2e8f0)",borderRadius:10,maxHeight:260,overflowY:"auto"}}>
+                  {[...g.tasks].sort((a,b)=>(b.dueDate||"").localeCompare(a.dueDate||"")).map((t,i)=>{
+                    const st=getFullSTS(data.customStatuses).find(x=>x.id===t.status)||STS.find(x=>x.id===t.status)||STS[0];
+                    const atr=t.dueDate&&t.dueDate<today&&t.status!=="done"&&t.status!=="archived";
+                    return(<div key={t.id} onClick={()=>onEdit(t)} title="Abrir para corrigir" style={{display:"flex",gap:8,alignItems:"center",padding:"6px 10px",borderTop:i?"1px solid var(--border,#e2e8f0)":"none",cursor:"pointer",fontSize:12,background:atr?"#fef2f2":"transparent"}}>
+                      <span style={{width:78,fontWeight:800,color:atr?"#b91c1c":"var(--text2)"}}>{t.dueDate?fmtDate(t.dueDate):"sem data"}</span>
+                      <span style={{fontSize:10.5,fontWeight:800,color:st.c,background:(st.c||"#64748b")+"18",padding:"1px 7px",borderRadius:9,whiteSpace:"nowrap"}}>{st.l}</span>
+                      <span style={{flex:1,minWidth:0,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",color:"var(--text2)"}}>{t.title}</span>
+                      <span style={{color:"var(--text4,#94a3b8)",whiteSpace:"nowrap"}}>{toArr(t.assignees).map(nomeColab).filter(Boolean).join(", ")}</span>
+                      <span style={{color:"#4f46e5",fontWeight:800}}>✎</span>
+                    </div>);
+                  })}
+                </div>
+              )}
             </div>
 
             {/* Ações */}
             <div style={{display:"flex",gap:6,flexShrink:0,alignSelf:"flex-start"}}>
-              {!g.svc&&<select value={g.tasks.some(t=>t._recFim)?"":(g.recurrenceId||"")} title="Mudar a recorrência desta série" onChange={e=>{
+              {g.tipo==="naoIniciada"&&<button onClick={()=>onEdit(g.tasks[0])} title="Abre a tarefa: ao salvar, as próximas ocorrências são criadas" style={{padding:"5px 12px",borderRadius:8,border:"1px solid #f59e0b",background:"#fffbeb",cursor:"pointer",fontSize:11,fontWeight:800,color:"#b45309",fontFamily:"inherit"}}>✎ Abrir e salvar para ativar</button>}
+              {g.tipo==="serie"&&!g.svc&&<select value={g.tasks.some(t=>t._recFim)?"":(g.recurrenceId||"")} title="Mudar a recorrência desta série" onChange={e=>{
                   const v=e.target.value;const rec=v?data.recurrences.find(r=>r.id===v):null;
                   if(!window.confirm(rec?`Mudar a série "${g.title}" para "${rec.name}"?\n\nAs tarefas pendentes de hoje em diante serão refeitas na nova regra. As concluídas não mudam.`:`Encerrar a série "${g.title}"?\n\nAs próximas ocorrências pendentes serão removidas. As concluídas não mudam.`))return;
                   setData(d=>{const r=recAlterarSerie(d.tasks,g.id,rec,null);setTimeout(()=>toast(rec?`↻ "${g.title}" agora é ${rec.name} (${r.criadas} próximas).`:`⏹ Série encerrada (${r.removidas} removidas).`,"ok",5000),0);return{...d,tasks:r.tasks};});
@@ -8308,7 +8370,9 @@ function PainelRecorrencias({data,setData,onEdit,toast}){
                 <option value="">⏹ Encerrar série</option>
                 {data.recurrences.map(r=><option key={r.id} value={r.id}>↻ {r.name}</option>)}
               </select>}
-              {!g.paused
+              {g.tipo==="rotina"?<span style={{fontSize:11,color:"var(--text3,#64748b)",maxWidth:200,lineHeight:1.35}}>Ligar/desligar e responsável em ⚙ Configurações → Rotina de postagens.</span>
+              :g.tipo==="naoIniciada"?null
+              :!g.paused
                 ?<button onClick={()=>archiveGroup(g.id)} title="Pausar/arquivar série" style={{padding:"5px 12px",borderRadius:8,border:"1px solid #e2e8f0",background:"var(--bg3)",cursor:"pointer",fontSize:11,fontWeight:700,color:"#64748b",fontFamily:"inherit",transition:"all .15s"}}
                   onMouseEnter={e=>e.currentTarget.style.color="#f59e0b"}
                   onMouseLeave={e=>e.currentTarget.style.color="#64748b"}
@@ -9890,25 +9954,35 @@ function IgConexaoResultado(){
 function useInstagramData(toast){
   const [ig,setIg]=React.useState({contas:[],posts:[]});
   const [carregado,setCarregado]=React.useState(false);
-  const aplicar=(p)=>{if(!p)return;setIg({contas:Array.isArray(p.contas)?p.contas:[],posts:Array.isArray(p.posts)?p.posts:[]});};
+  // carimbo (_savedAt) da versão mostrada: só cresce. Versão mais antiga que chega atrasada pelo
+  // tempo real é ignorada (antes ela fazia o post "voltar" de etapa na tela).
+  const ultTsRef=React.useRef(0);
+  const aplicar=(p)=>{if(!p)return;const ts=Number(p._savedAt||0);if(ts&&ts<ultTsRef.current)return;if(ts)ultTsRef.current=ts;setIg({contas:Array.isArray(p.contas)?p.contas:[],posts:Array.isArray(p.posts)?p.posts:[]});};
   React.useEffect(()=>{
     let ok=true;
     (async()=>{try{const{data:row}=await sb.from("app_data").select("payload").eq("id",IG_ROW_ID).maybeSingle();if(ok){aplicar(row?.payload||{contas:[],posts:[]});setCarregado(true);}}catch(e){if(ok)setCarregado(true);}})();
     // linha grande pode chegar sem o conteúdo pelo tempo real: aí busca no banco
-    let ultTs=0;
-    const buscar=async()=>{try{const{data:r}=await sb.from("app_data").select("ts:payload->>_savedAt").eq("id",IG_ROW_ID).maybeSingle();const ts=Number(r?.ts||0);if(ts&&ts!==ultTs){const{data:row}=await sb.from("app_data").select("payload").eq("id",IG_ROW_ID).maybeSingle();if(ok&&row?.payload){ultTs=ts;aplicar(row.payload);}}}catch(e){}};
-    const ch=sb.channel("instagram_mod").on("postgres_changes",{event:"*",schema:"public",table:"app_data",filter:`id=eq.${IG_ROW_ID}`},pl=>{const np=pl.new?.payload;if(np&&Array.isArray(np.posts)){ultTs=Number(np._savedAt||0);aplicar(np);}else buscar();}).subscribe();
+    const buscar=async()=>{try{const{data:r}=await sb.from("app_data").select("ts:payload->>_savedAt").eq("id",IG_ROW_ID).maybeSingle();const ts=Number(r?.ts||0);if(ts&&ts>ultTsRef.current){const{data:row}=await sb.from("app_data").select("payload").eq("id",IG_ROW_ID).maybeSingle();if(ok&&row?.payload)aplicar(row.payload);}}catch(e){}};
+    const ch=sb.channel("instagram_mod").on("postgres_changes",{event:"*",schema:"public",table:"app_data",filter:`id=eq.${IG_ROW_ID}`},pl=>{const np=pl.new?.payload;if(np&&Array.isArray(np.posts))aplicar(np);else buscar();}).subscribe();
     const iv=setInterval(buscar,10000);
     const vis=()=>{if(document.visibilityState==="visible")buscar();};document.addEventListener("visibilitychange",vis);
     return()=>{ok=false;clearInterval(iv);document.removeEventListener("visibilitychange",vis);try{sb.removeChannel(ch);}catch(e){}};
   },[]);
   // Aplica a alteração sobre a versão mais nova do banco (não perde o que outra pessoa salvou)
-  const atualizar=async(fn,msgErro)=>{
+  // As gravações desta aba vão em FILA (uma de cada vez, na ordem dos cliques). Antes, o salvamento
+  // automático do editor e o "Enviar para aprovação" corriam juntos e o mais lento gravava por cima
+  // (o post voltava para Rascunho).
+  const filaRef=React.useRef(Promise.resolve());
+  const atualizar=(fn,msgErro)=>{
     setIg(prev=>{const n=fn({contas:[...prev.contas],posts:[...prev.posts]});return n;});
-    try{
-      const final=await gravarMesclado(IG_ROW_ID,(rem)=>{const base={contas:Array.isArray(rem?.contas)?[...rem.contas]:[],posts:Array.isArray(rem?.posts)?[...rem.posts]:[]};const n=fn(base);return{...(rem||{}),contas:n.contas,posts:n.posts};});
-      aplicar(final);try{window.dispatchEvent(new Event("mdtec-ig-mudou"));}catch(e){}return true;
-    }catch(e){toast&&toast(msgErro||"⚠️ Não foi possível salvar no Instagram. Tente de novo.","err");return false;}
+    const run=async()=>{
+      try{
+        const final=await gravarMesclado(IG_ROW_ID,(rem)=>{const base={contas:Array.isArray(rem?.contas)?[...rem.contas]:[],posts:Array.isArray(rem?.posts)?[...rem.posts]:[]};const n=fn(base);return{...(rem||{}),contas:n.contas,posts:n.posts};});
+        aplicar(final);try{window.dispatchEvent(new Event("mdtec-ig-mudou"));}catch(e){}return true;
+      }catch(e){toast&&toast(msgErro||"⚠️ Não foi possível salvar no Instagram. Tente de novo.","err");return false;}
+    };
+    const p=filaRef.current.then(run,run);filaRef.current=p.catch(()=>{});
+    return p;
   };
   return{ig,carregado,atualizar};
 }
@@ -10339,8 +10413,25 @@ function IgPostEditor({open,post,novo,contas,collaborators,companies,posts,userN
   const IG_FORA_AUTO=["robo","status","aprovadoPor","aprovadoEm","aprovadoAssinatura","aprovadoRegistradoPor","aprovadoComSenha","alertas","alertasPendentes","autoPublicar","avisado","editadoEm","editadoPor","criadoEm","criadoPor","quando"];
   const sigAuto=(p)=>{if(!p)return"";const o={};Object.keys(p).sort().forEach(k=>{if(!IG_FORA_AUTO.includes(k))o[k]=p[k];});return JSON.stringify(o);};
   const ultimoSalvo=React.useRef("");const autoRef=React.useRef(null);
+  const baseRef=React.useRef(null); // versão do post de onde o formulário partiu (base da mescla ao salvar)
   const [salvoEm,setSalvoEm]=React.useState(null);
-  React.useEffect(()=>{if(open&&post){const cp=JSON.parse(JSON.stringify(post));if(cp.status==="ideia")cp.status="producao";ultimoSalvo.current=sigAuto(cp);setSalvoEm(null);}},[open,post?.id]);
+  React.useEffect(()=>{if(open&&post){const cp=JSON.parse(JSON.stringify(post));if(cp.status==="ideia")cp.status="producao";ultimoSalvo.current=sigAuto(cp);baseRef.current=post.criadoEm?JSON.parse(JSON.stringify(post)):null;setSalvoEm(null);}},[open,post?.id]);
+  // Alguém mudou o post enquanto o editor estava aberto (outra pessoa, o Kanban, o robô):
+  // traz para o formulário os campos que EU não mexi — assim a tela mostra a etapa real.
+  React.useEffect(()=>{
+    if(!open||!f||!post||post.id!==f.id||!post.criadoEm)return;
+    const b=baseRef.current;
+    if(!b){baseRef.current=JSON.parse(JSON.stringify(post));return;}
+    if(deq(post,b))return;
+    const upd={};
+    Object.keys({...post,...b}).forEach(k=>{if(k!=="robo"&&!deq(post[k],b[k])&&deq(f[k],b[k]))upd[k]=post[k];});
+    baseRef.current=JSON.parse(JSON.stringify(post));
+    if(Object.keys(upd).length){
+      const nf={...f,...upd};
+      if(sigAuto(f)===ultimoSalvo.current)ultimoSalvo.current=sigAuto(nf); // não dispara salvamento só por ter recebido a mudança
+      setF(nf);
+    }
+  },[post]);// eslint-disable-line
   const sigF=sigAuto(f);
   React.useEffect(()=>{
     if(!open||!f||sigF===ultimoSalvo.current)return;
@@ -10393,7 +10484,7 @@ function IgPostEditor({open,post,novo,contas,collaborators,companies,posts,userN
     const st=extra.status||f.status;
     if(!f.contaId&&st!=="rascunho"){toast("⚠️ Escolha a conta do Instagram.","warn");setAba("conteudo");return;}
     if(f.data&&!/^\d{4}-\d{2}-\d{2}$/.test(f.data)){toast("⚠️ A data do post está inválida (confira o ano). Corrija antes de salvar.","err",8000);setAba("conteudo");return;}
-    onSalvar(finalizar(extra),fechar);
+    onSalvar(finalizar(extra),fechar,baseRef.current);
   };
   const exigirSemAlertas=()=>{{const e=igChecarFormato(f).filter(x=>x.n==="erro");if(e.length){toast("⛔ "+e[0].t,"err",8000);setAba("conteudo");return false;}}if(f.data&&!/^\d{4}-\d{2}-\d{2}$/.test(f.data)){toast("⚠️ A data do post está inválida (confira o ano).","err",8000);setAba("conteudo");return false;}if(alertasPendentes){toast("🛡 Revise os alertas de conta errada (quadro vermelho) antes de seguir.","err",7000);setAba("conteudo");return false;}return true;};
   const enviarAprovacao=()=>{
@@ -10447,14 +10538,14 @@ function IgPostEditor({open,post,novo,contas,collaborators,companies,posts,userN
   const dataOk=!f.data||/^\d{4}-\d{2}-\d{2}$/.test(f.data);
   autoRef.current=(sig)=>{
     if(publicado||(ehNovo&&!temAlgo)||!dataOk||(!f.contaId&&etapa!=="rascunho"))return;
-    const s=finalizar();onSalvar(s,false);ultimoSalvo.current=sig;setSalvoEm(Date.now());
+    const s=finalizar();onSalvar(s,false,baseRef.current);ultimoSalvo.current=sig;setSalvoEm(Date.now());
     if(s.status!==f.status||s.aprovadoPor!==f.aprovadoPor)setF(p=>({...p,status:s.status,aprovadoPor:s.aprovadoPor,aprovadoEm:s.aprovadoEm,aprovadoAssinatura:s.aprovadoAssinatura,aprovadoRegistradoPor:s.aprovadoRegistradoPor}));
   };
   // Fechar: o que mudou desde o último salvamento automático é salvo agora
   const fecharEditor=()=>{
     const pendente=sigAuto(f)!==ultimoSalvo.current;
     if(!publicado&&pendente&&(ehNovo?temAlgo:true)&&dataOk&&(f.contaId||etapa==="rascunho")){
-      onSalvar(finalizar(),true);
+      onSalvar(finalizar(),true,baseRef.current);
       if(ehNovo&&etapa==="rascunho")toast("📝 Post guardado em Rascunho — continue depois pela coluna Rascunho.","ok",6000);
       return;
     }
@@ -10465,7 +10556,7 @@ function IgPostEditor({open,post,novo,contas,collaborators,companies,posts,userN
     :etapa==="rascunho"?<Btn onClick={irProducao} sz="sm" col="#0284c7">🎨 Mandar para Produção</Btn>
     :etapa==="producao"?<Btn onClick={enviarAprovacao} sz="sm" col="#b45309">📤 Enviar para aprovação</Btn>
     :etapa==="aprovacao"?(aprovadoValido?<Btn onClick={agendar} sz="sm" col="#4f46e5">📅 Agendar</Btn>:<Btn onClick={()=>aprovar(conta?.tipo==="propria"?userName:(conta?.contatoAprovacao||""))} sz="sm" col="#16a34a">✅ Aprovar</Btn>)
-    :etapa==="agendado"?<>{conectada&&(f.midias||[]).length>0&&<Btn onClick={()=>{if(!exigirSemAlertas())return;onSalvar(finalizar(),false);onPostar(finalizar());}} sz="sm" col="#e1306c">🚀 Publicar agora</Btn>}</>:null;
+    :etapa==="agendado"?<>{conectada&&(f.midias||[]).length>0&&<Btn onClick={()=>{if(!exigirSemAlertas())return;onSalvar(finalizar(),false,baseRef.current);onPostar(finalizar());}} sz="sm" col="#e1306c">🚀 Publicar agora</Btn>}</>:null;
   return(
     <Modal open={open} onClose={fecharEditor} fecharFora={false} title={(ehNovo?"✨ Novo post":"✏️ Editar post")+(conta?" · @"+user:"")} width={1020}><div data-norascunho="">
       <div style={{display:"flex",flexDirection:"column",gap:10,marginBottom:12}}>
@@ -11953,19 +12044,29 @@ function InstagramPage({toast,data,myCollab,isAdmin,userName}){
       if(ex)setEditor(ex);else novoPost({contaId:q.contaId,data:q.data,hora:q.hora||"09:00",hashtags:contaDe(q.contaId)?.hashtagsPadrao||"",responsavelId:contaDe(q.contaId)?.respPadrao||myId||""});};
     abrir();window.addEventListener("mdtec-ig-abrir",abrir);return()=>window.removeEventListener("mdtec-ig-abrir",abrir);
   },[carregado]);// eslint-disable-line
-  const salvarPost=async(p,fechar=true)=>{
+  // base = versão do post de onde o editor partiu. Com ela, grava SÓ os campos que o editor mudou
+  // por cima da versão atual do banco: um salvamento atrasado não desfaz a etapa/aprovação que
+  // outra pessoa (ou outro clique) gravou nesse meio-tempo.
+  const salvarPost=async(p,fechar=true,base=null)=>{
     const agora=new Date().toISOString();
     const antigo=ig.posts.find(x=>x.id===p.id);
     const next=igComQuando({...p,criadoPor:p.criadoPor||userName||"",criadoEm:p.criadoEm||agora,editadoEm:agora,editadoPor:userName||""});
-    // não sobrescreve o que o robô gravou (estado da publicação)
-    // (se alguém tirou o post de "Publicado" de propósito, zera o estado do robô para não republicar sem querer)
-    const vivo=ig.posts.find(x=>x.id===p.id);if(vivo){next.robo=(vivo.status==="publicado"&&p.status!=="publicado")?{}:vivo.robo;}
-    // se mudou data/hora/status, o aviso volta a valer
-    if(antigo&&(antigo.data!==next.data||antigo.hora!==next.hora||antigo.status!==next.status))next.avisado=false;
     // mídias removidas no editor → apaga do banco
     if(antigo){const ids=new Set((next.midias||[]).flatMap(m=>[m.id,m.original&&m.original.id].filter(Boolean)));(antigo.midias||[]).filter(m=>!ids.has(m.id)&&!usadaEmOutro(m.id,next.id)).forEach(igApagarMidia);}
-    const ok=await atualizar(d=>({...d,posts:d.posts.some(x=>x.id===next.id)?d.posts.map(x=>x.id===next.id?next:x):[...d.posts,next]}));
+    const juntar=(x)=>{
+      let out;
+      if(!x)out={...next};
+      else if(!base)out={...next};
+      else{out={...x};Object.keys(next).forEach(k=>{if(k!=="robo"&&!deq(next[k],base[k]))out[k]=next[k];});out.editadoEm=next.editadoEm;out.editadoPor=next.editadoPor;out=igComQuando(out);}
+      // não sobrescreve o que o robô gravou (estado da publicação); se tiraram o post de "Publicado" de propósito, zera o robô
+      out.robo=x?((x.status==="publicado"&&out.status!=="publicado")?{}:x.robo):(next.robo||{});
+      // se mudou data/hora/status, o aviso volta a valer
+      if(x&&(x.data!==out.data||x.hora!==out.hora||x.status!==out.status))out.avisado=false;
+      return out;
+    };
+    const ok=await atualizar(d=>({...d,posts:d.posts.some(x=>x.id===next.id)?d.posts.map(x=>x.id===next.id?juntar(x):x):[...d.posts,juntar(null)]}));
     if(ok&&fechar){toast("💾 Post salvo","ok");setEditor(null);}
+    return ok;
   };
   const usadaEmOutro=(mid,postId)=>ig.posts.some(x=>x.id!==postId&&(x.midias||[]).some(m=>m.id===mid||(m.original&&m.original.id===mid))||(x.id!==postId&&x.capa&&x.capa.midia&&x.capa.midia.id===mid));
   const excluirPost=async(p)=>{
@@ -12516,6 +12617,15 @@ function recAjustarFeriados(data){
   return{...data,recSuprimidas:supr,tasks:[...tarefas.filter(t=>!remover.has(t.id)).map(t=>{let n=upd[t.id]?{...t,...upd[t.id]}:t;if(addCk[t.id]||tirarCk[t.id])n={...n,checklist:ajCk(n)};return n;}),...novas]};
 }
 // devolve as novas tarefas que faltam (ou [] se nada a fazer)
+// série pausada (a última ocorrência foi arquivada) ou encerrada (_recFim): nenhum gerador recria sozinho
+function recSeriePausadaOuEncerrada(lista){
+  const ts=toArr(lista).filter(t=>!t._recJuntada);
+  if(ts.some(t=>t._recFim))return true;
+  if(!ts.length)return false;
+  const o=(t)=>t._recDataOrig||t.dueDate||"";
+  const ultima=[...ts].sort((a,b)=>o(a).localeCompare(o(b)))[ts.length-1];
+  return ultima.status==="archived";
+}
 function recRenovarSeries(data){
   const tarefas=data.tasks||[];const recs=data.recurrences||[];
   const hoje=new Date();hoje.setHours(0,0,0,0);
@@ -12864,28 +12974,32 @@ function App(){
     const nextMonthEnd=new Date(hoje.getFullYear(),hoje.getMonth()+2,0);
     const nextMonthKey=nextMonthStart.toISOString().slice(0,7);
     // Agrupar tarefas por _recGroup para encontrar séries ativas com _seqEnd
-    const groups={};
+    const groups={};const todasDoGrupo={};
     data.tasks.forEach(t=>{
-      if(!t._recGroup||t.status==="archived") return;
-      if(!groups[t._recGroup]) groups[t._recGroup]={tasks:[],seqEnd:t._seqEnd||null,serviceId:t._serviceId||null,recurrenceId:t._recurrenceId||null,base:t};
+      if(!t._recGroup) return;
+      (todasDoGrupo[t._recGroup]=todasDoGrupo[t._recGroup]||[]).push(t);
+      if(t.status==="archived") return;
+      if(!groups[t._recGroup]) groups[t._recGroup]={id:t._recGroup,tasks:[],seqEnd:t._seqEnd||null,serviceId:t._serviceId||null,recurrenceId:t._recurrenceId||null,base:t};
       groups[t._recGroup].tasks.push(t);
     });
     const newTasks=[];
     Object.values(groups).forEach(g=>{
       if(!g.seqEnd) return; // série sem limite definido — ignora geração lazy
+      if(recSeriePausadaOuEncerrada(todasDoGrupo[g.id]||g.tasks)) return; // pausada/encerrada não volta sozinha
       const seqEnd=new Date(g.seqEnd+"T23:59:59");
       if(nextMonthStart>seqEnd) return; // série já terminou
-      const existingDates=new Set(g.tasks.map(t=>t.dueDate).filter(Boolean));
+      const existingDates=new Set((todasDoGrupo[g.id]||g.tasks).flatMap(t=>[t.dueDate,t._recDataOrig]).filter(Boolean));
       const rec=g.recurrenceId?data.recurrences.find(r=>r.id===g.recurrenceId):null;
       const svc=g.serviceId?data.services.find(s=>s.id===g.serviceId):null;
       if(!rec) return;
-      const base={...g.base,id:uid(),status:"todo",completedAt:null,archivedAt:null,createdAt:todayStr(),comments:[],history:[],pinned:false};
+      const base={...g.base,id:uid(),status:"todo",_recJuntada:null,completedAt:null,completedBy:null,completedByName:null,archivedAt:null,createdAt:todayStr(),comments:[],history:[],pinned:false};
       const push=(ds)=>{
         if(existingDates.has(ds)) return;
         const d=new Date(ds+"T12:00:00");
         if(d<nextMonthStart||d>nextMonthEnd) return; // só mês seguinte
         if(d>seqEnd) return;
-        newTasks.push({...base,id:uid(),dueDate:ds,checklist:toArr(svc?.checklist||base.checklist).map(ck=>({...ck,id:uid(),done:false}))});
+        existingDates.add(ds);
+        newTasks.push({...base,id:"rec_"+g.id+"_"+ds,dueDate:ds,_recDataOrig:null,checklist:toArr(svc?.checklist||base.checklist).map(ck=>({...ck,id:uid(),done:false}))}); // id fixo: dois computadores não duplicam
       };
       if(rec.interval==="monthly"){
         const td=base.dueDate?new Date(base.dueDate+"T12:00:00").getDate():1;
@@ -12905,7 +13019,7 @@ function App(){
       }
     });
     if(newTasks.length>0){
-      setData(d=>({...d,tasks:[...d.tasks,...newTasks]}));
+      setData(d=>{const ids=new Set(d.tasks.map(t=>t.id));const add=newTasks.filter(t=>!ids.has(t.id));return add.length?{...d,tasks:[...d.tasks,...add]}:d;});
       toast(`↻ ${newTasks.length} tarefa${newTasks.length>1?"s recorrentes geradas":"recorrente gerada"} para ${nextMonthKey}.`,"ok");
     }
   },[synced]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -12983,7 +13097,9 @@ function App(){
     const horizon=new Date(today); horizon.setDate(today.getDate()+7); // renova quando restar ≤7 dias
     // Mapear todos os _recGroup existentes com suas tarefas ativas
     const groupMap={}; // recGroupId → {recurrence, tasks[], base tarefa}
+    const todasDoGrupo={};
     data.tasks.forEach(t=>{
+      if(t._recGroup)(todasDoGrupo[t._recGroup]=todasDoGrupo[t._recGroup]||[]).push(t);
       if(!t._recGroup||t.status==="archived") return;
       if(!groupMap[t._recGroup]) groupMap[t._recGroup]={tasks:[],base:null};
       groupMap[t._recGroup].tasks.push(t);
@@ -12995,6 +13111,9 @@ function App(){
       // Pegar tarefa de referência do grupo
       const sample=grp.tasks[0];
       if(!sample) return;
+      // séries comuns são renovadas por recRenovarSeries (respeita feriados, fim e pausa); aqui só as de SERVIÇO
+      if(!sample._serviceId) return;
+      if(recSeriePausadaOuEncerrada(todasDoGrupo[grpId]||grp.tasks)) return; // pausada/encerrada não volta sozinha
       // Descobrir recorrência via _serviceId → serviço → recorrência
       // OU via campo _recurrenceId se existir
       const svc=sample._serviceId?data.services.find(s=>s.id===sample._serviceId):null;
@@ -13014,24 +13133,24 @@ function App(){
       }
       // Precisa renovar — gerar próximas 4 semanas a partir de hoje
       const end=new Date(today); end.setDate(today.getDate()+28);
-      const existingDates=new Set(grp.tasks.map(t=>t.dueDate||""));
+      const existingDates=new Set((todasDoGrupo[grpId]||grp.tasks).flatMap(t=>[t.dueDate||"",t._recDataOrig||""]));
       const cleanCk=(sample.checklist||[]).map(c=>({...c,id:uid(),done:false}));
-      const base={...sample,status:"todo",completedAt:null,completedBy:null,completedByName:null,archivedAt:null,archivedBy:null,history:[],comments:[],checklist:cleanCk.map(c=>({...c,doneBy:null,doneAt:null}))};
+      const base={...sample,status:"todo",_recDataOrig:null,_recJuntada:null,completedAt:null,completedBy:null,completedByName:null,archivedAt:null,archivedBy:null,history:[],comments:[],checklist:cleanCk.map(c=>({...c,doneBy:null,doneAt:null}))};
       if(rec.interval==="daily"){
         for(let d=new Date(today);d<=end;d.setDate(d.getDate()+1)){
           const ds=d.toISOString().slice(0,10);
-          if(!existingDates.has(ds)) toAdd.push({...base,id:uid(),dueDate:ds,createdAt:todayStr()});
+          if(!existingDates.has(ds)) toAdd.push({...base,id:"rec_"+grpId+"_"+ds,dueDate:ds,createdAt:todayStr()});
         }
       } else if(rec.interval==="custom_days"&&Array.isArray(rec.days)&&rec.days.length>0){
         for(let d=new Date(today);d<=end;d.setDate(d.getDate()+1)){
           const ds=d.toISOString().slice(0,10);
-          if(rec.days.includes(d.getDay())&&!existingDates.has(ds)) toAdd.push({...base,id:uid(),dueDate:ds,createdAt:todayStr()});
+          if(rec.days.includes(d.getDay())&&!existingDates.has(ds)) toAdd.push({...base,id:"rec_"+grpId+"_"+ds,dueDate:ds,createdAt:todayStr()});
         }
       } else if(rec.interval==="weekly"){
         const tdow=sample.dueDate?new Date(sample.dueDate+"T12:00:00").getDay():today.getDay();
         for(let d=new Date(today);d<=end;d.setDate(d.getDate()+1)){
           const ds=d.toISOString().slice(0,10);
-          if(d.getDay()===tdow&&!existingDates.has(ds)) toAdd.push({...base,id:uid(),dueDate:ds,createdAt:todayStr()});
+          if(d.getDay()===tdow&&!existingDates.has(ds)) toAdd.push({...base,id:"rec_"+grpId+"_"+ds,dueDate:ds,createdAt:todayStr()});
         }
       } else if(rec.interval==="biweekly"){
         const tdow=sample.dueDate?new Date(sample.dueDate+"T12:00:00").getDay():today.getDay();
@@ -13039,7 +13158,7 @@ function App(){
         for(let d=new Date(today);d<=end;d.setDate(d.getDate()+1)){
           if(d.getDay()===tdow){
             const ds=d.toISOString().slice(0,10);
-            if(cnt%2===0&&!existingDates.has(ds)) toAdd.push({...base,id:uid(),dueDate:ds,createdAt:todayStr()});
+            if(cnt%2===0&&!existingDates.has(ds)) toAdd.push({...base,id:"rec_"+grpId+"_"+ds,dueDate:ds,createdAt:todayStr()});
             cnt++;
           }
         }
@@ -13048,18 +13167,18 @@ function App(){
         for(let m=0;m<3;m++){
           const d=new Date(today.getFullYear(),today.getMonth()+m,targetDay);
           const ds=d.toISOString().slice(0,10);
-          if(d>=today&&!existingDates.has(ds)) toAdd.push({...base,id:uid(),dueDate:ds,createdAt:todayStr()});
+          if(d>=today&&!existingDates.has(ds)) toAdd.push({...base,id:"rec_"+grpId+"_"+ds,dueDate:ds,createdAt:todayStr()});
         }
       } else if(rec.interval==="quarterly"){
         for(let q=0;q<2;q++){
           const d=new Date(today.getFullYear(),today.getMonth()+q*3,today.getDate());
           const ds=d.toISOString().slice(0,10);
-          if(!existingDates.has(ds)) toAdd.push({...base,id:uid(),dueDate:ds,createdAt:todayStr()});
+          if(!existingDates.has(ds)) toAdd.push({...base,id:"rec_"+grpId+"_"+ds,dueDate:ds,createdAt:todayStr()});
         }
       }
     });
     if(toAdd.length===0) return;
-    setData(d=>({...d,tasks:[...d.tasks,...toAdd]}));
+    setData(d=>{const ids=new Set(d.tasks.map(t=>t.id));const add=toAdd.filter(t=>!ids.has(t.id));return add.length?{...d,tasks:[...d.tasks,...add]}:d;});
     toast(`↻ ${toAdd.length} tarefa${toAdd.length>1?"s recorrentes renovadas":"recorrente renovada"} automaticamente.`,"ok");
   },[synced]); // eslint-disable-line react-hooks/exhaustive-deps
   const _gp=new URLSearchParams(window.location.search);
@@ -13286,7 +13405,12 @@ function App(){
       if(prev&&prev.status!=="done"&&updated.status==="done"&&!myPerms.canComplete){toast("🔒 Você não tem permissão para concluir tarefas.","err");return;}
       if(prev&&prev.status!==updated.status&&updated.status!=="done"&&!myPerms.canAdvanceStatus){toast("🔒 Você não tem permissão para avançar o status.","err");return;}
     }
-    {const prev=data.tasks.find(t=>t.id===updated.id);const msg=checklistBloqueia({...updated,status:prev?prev.status:(updated.status==="done"||updated.status==="review"?"todo":updated.status)},updated.status);if(msg){toast(msg,"warn",7000);return;}}
+    {const prev=data.tasks.find(t=>t.id===updated.id);
+      // se não mexi no checklist no formulário, vale o checklist ATUAL da tarefa (ex.: a rotina de postagens
+      // marcou os itens sozinha enquanto o formulário estava aberto) — antes barrava "Enviar para Revisão" com dados velhos
+      const orig=taskModal.task&&taskModal.task.id===updated.id?taskModal.task:null;
+      const ckAtual=prev&&orig&&deq(toArr(updated.checklist),toArr(orig.checklist))?toArr(prev.checklist):toArr(updated.checklist);
+      const msg=checklistBloqueia({...updated,checklist:ckAtual,status:prev?prev.status:(updated.status==="done"||updated.status==="review"?"todo":updated.status)},updated.status);if(msg){toast(msg,"warn",7000);return;}}
     // Comentários novos: avisa mencionados, responsáveis e administradores
     const prevComments=data.tasks.find(t=>t.id===updated.id)?.comments||[];
     const newComments=(updated.comments||[]).filter(nc=>!prevComments.find(pc=>pc.id===nc.id));
@@ -13548,7 +13672,8 @@ function App(){
     const iNovo=ordem.indexOf(novo),iAtual=ordem.indexOf(task.status||"todo");
     if(iNovo<0||limite<0||iNovo<limite||iNovo<=iAtual&&iAtual>=limite)return null;
     const lbl=sts.find(s=>s.id===novo)?.l||novo;
-    if(task._rotinaIG){const f=ck.filter(c=>!c.done).map(c=>c.text);return `📸 Ainda falta post em Aprovação/Agendado para: ${f.slice(0,6).join(" · ")}${f.length>6?" e mais "+(f.length-6):""}.`;}
+    if(task._rotinaIG){try{window.dispatchEvent(new Event("mdtec-ig-mudou"));}catch(e){} // relê o Marketing agora (pode ter post recém-aprovado)
+      const f=ck.filter(c=>!c.done).map(c=>c.text);return `📸 Ainda falta post em Aprovação/Agendado para: ${f.slice(0,6).join(" · ")}${f.length>6?" e mais "+(f.length-6):""}.`;}
     return `☑ "${task.title||"Tarefa"}": conclua o checklist antes de enviar para ${lbl} — faltam ${falta} de ${ck.length} itens.`;
   };
   const bulkUpdate=(action,ids,value)=>{

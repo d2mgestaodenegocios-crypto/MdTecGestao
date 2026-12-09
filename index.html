@@ -1196,11 +1196,17 @@ function mergePayload(base,local,remote,kfs){
 
 // Lê a linha do banco, mescla com as minhas edições e grava SOMENTE se ninguém gravou nesse meio-tempo
 // (compare-and-swap no carimbo _savedAt). Se alguém gravou, lê de novo e refaz a mescla (até 5 vezes).
-async function gravarMesclado(rowId,mesclar){
+// conhecido (opcional): última versão do servidor que esta aba já tem. A 1ª tentativa usa ela sem baixar
+// a linha inteira; o compare-and-swap garante que só grava se o banco ainda estiver nessa versão.
+async function gravarMesclado(rowId,mesclar,conhecido){
   for(let t=0;t<5;t++){
-    const{data:row,error:e1}=await sb.from("app_data").select("payload").eq("id",rowId).maybeSingle();
-    if(e1)throw e1;
-    const remoto=row?.payload||null;
+    let remoto;
+    if(t===0&&conhecido&&conhecido._savedAt!=null){remoto=conhecido;}
+    else{
+      const{data:row,error:e1}=await sb.from("app_data").select("payload").eq("id",rowId).maybeSingle();
+      if(e1)throw e1;
+      remoto=row?.payload||null;
+    }
     const final=mesclar(remoto);
     const ts=Math.max(Date.now(),((remoto&&remoto._savedAt)||0)+1); // sempre cresce, mesmo com relógio atrasado
     final._savedAt=ts;final._t=ts;
@@ -1430,13 +1436,17 @@ function useSharedData() {
     if (isSavingRef.current) { armSave(400); return; }
     isSavingRef.current = true;
     const snapshot = latestStateRef.current;
+    // A base da mescla tem que ser a versão do servidor da qual o snapshot derivou. Se o tempo real
+    // trocar baseRef durante o save, usar a base nova fazia o snapshot (antigo) parecer "edição minha"
+    // e desfazia no banco o que outra pessoa acabou de mover (card voltava de etapa).
+    const baseSnap = baseRef.current;
     try {
       if (!snapshot) return;
       const me = window.__mdtecQuem || localStorage.getItem(USER_KEY) || "";
       const toSave = await gravarMesclado(1, (remoto) => {
-        const merged = remoto ? merge3(baseRef.current || {}, snapshot, preencherPadroes(remoto)) : { ...snapshot };
+        const merged = remoto ? merge3(baseSnap || {}, snapshot, preencherPadroes(remoto)) : { ...snapshot };
         return { ...merged, _savedBy: me, _savedSessao: MY_NAME };
-      });
+      }, baseSnap);
       myLastSave.current = toSave._savedAt;
       failCount.current = 0;
       baseRef.current = toSave;
@@ -1522,6 +1532,7 @@ function useSharedData() {
   const setData = useCallback((updater, _deletedIds=[]) => {
     setRaw(prev => {
       const next = typeof updater === "function" ? updater(prev) : updater;
+      if (next === prev) return prev; // nada mudou (ex.: rotinas automáticas): não grava o documento inteiro à toa
       latestStateRef.current = next;
       armSave(300);
       return next;
@@ -9957,7 +9968,11 @@ function useInstagramData(toast){
   // carimbo (_savedAt) da versão mostrada: só cresce. Versão mais antiga que chega atrasada pelo
   // tempo real é ignorada (antes ela fazia o post "voltar" de etapa na tela).
   const ultTsRef=React.useRef(0);
-  const aplicar=(p)=>{if(!p)return;const ts=Number(p._savedAt||0);if(ts&&ts<ultTsRef.current)return;if(ts)ultTsRef.current=ts;setIg({contas:Array.isArray(p.contas)?p.contas:[],posts:Array.isArray(p.posts)?p.posts:[]});};
+  // Alterações desta aba ainda não gravadas: são reaplicadas por cima de toda versão que chega do banco.
+  // Sem isso, um save de outra pessoa (ou do robô) chegando antes do meu mostrava o post na etapa antiga.
+  const pendentesRef=React.useRef([]);
+  const comPendentes=(d)=>pendentesRef.current.reduce((acc,f)=>{try{return f({contas:[...acc.contas],posts:[...acc.posts]});}catch(e){return acc;}},d);
+  const aplicar=(p)=>{if(!p)return;const ts=Number(p._savedAt||0);if(ts&&ts<ultTsRef.current)return;if(ts)ultTsRef.current=ts;setIg(comPendentes({contas:Array.isArray(p.contas)?p.contas:[],posts:Array.isArray(p.posts)?p.posts:[]}));};
   React.useEffect(()=>{
     let ok=true;
     (async()=>{try{const{data:row}=await sb.from("app_data").select("payload").eq("id",IG_ROW_ID).maybeSingle();if(ok){aplicar(row?.payload||{contas:[],posts:[]});setCarregado(true);}}catch(e){if(ok)setCarregado(true);}})();
@@ -9975,11 +9990,18 @@ function useInstagramData(toast){
   const filaRef=React.useRef(Promise.resolve());
   const atualizar=(fn,msgErro)=>{
     setIg(prev=>{const n=fn({contas:[...prev.contas],posts:[...prev.posts]});return n;});
+    pendentesRef.current=[...pendentesRef.current,fn];
+    const tirarPendente=()=>{pendentesRef.current=pendentesRef.current.filter(f=>f!==fn);};
     const run=async()=>{
       try{
         const final=await gravarMesclado(IG_ROW_ID,(rem)=>{const base={contas:Array.isArray(rem?.contas)?[...rem.contas]:[],posts:Array.isArray(rem?.posts)?[...rem.posts]:[]};const n=fn(base);return{...(rem||{}),contas:n.contas,posts:n.posts};});
-        aplicar(final);try{window.dispatchEvent(new Event("mdtec-ig-mudou"));}catch(e){}return true;
-      }catch(e){toast&&toast(msgErro||"⚠️ Não foi possível salvar no Instagram. Tente de novo.","err");return false;}
+        tirarPendente();aplicar(final);try{window.dispatchEvent(new Event("mdtec-ig-mudou"));}catch(e){}return true;
+      }catch(e){
+        // falhou de vez: tira a alteração da tela (volta ao que está no banco) e avisa
+        tirarPendente();ultTsRef.current=0;
+        try{const{data:row}=await sb.from("app_data").select("payload").eq("id",IG_ROW_ID).maybeSingle();if(row?.payload)aplicar(row.payload);}catch(e2){}
+        toast&&toast(msgErro||"⚠️ Não foi possível salvar no Instagram. Tente de novo.","err");return false;
+      }
     };
     const p=filaRef.current.then(run,run);filaRef.current=p.catch(()=>{});
     return p;

@@ -1,6 +1,6 @@
 // Build do MdTec Gestão: converte o JSX UMA vez na publicação (antes o navegador baixava o Babel
 // e convertia ~20 mil linhas a cada abertura). Saída em dist/ — só o que o site precisa.
-import { readFileSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, rmSync, cpSync, existsSync } from "node:fs";
 import { transformSync } from "@babel/core";
 
 const ORIGEM = "index.html";
@@ -44,4 +44,6 @@ if (/babel\.min\.js/.test(saida)) throw new Error("O Babel do navegador ainda es
 rmSync("dist", { recursive: true, force: true });
 mkdirSync("dist");
 writeFileSync("dist/index.html", final);
+// arquivos para baixar (ex.: modelo da planilha de legendas do robô do OneDrive)
+if (existsSync("modelos")) cpSync("modelos", "dist/modelos", { recursive: true });
 console.log(`✓ ${blocos} bloco(s) convertido(s). dist/index.html: ${(final.length / 1048576).toFixed(2)} MB (origem ${(html.length / 1048576).toFixed(2)} MB)`);

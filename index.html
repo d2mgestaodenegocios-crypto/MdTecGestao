@@ -9867,6 +9867,20 @@ async function igMidiaParaArquivo(m,idx){
 
 // ── Robô de publicação (Supabase Edge Function "instagram") ─────────
 const IG_FUNC_URL=SUPABASE_URL+"/functions/v1/instagram";
+// ── Robô do OneDrive (Supabase Edge Function "onedrive") — só aceita o login seguro ──
+const OD_FUNC_URL=SUPABASE_URL+"/functions/v1/onedrive";
+async function odApi(acao,dados={}){
+  let jwt="";try{const{data}=await sb.auth.getSession();jwt=data?.session?.access_token||"";}catch(e){}
+  if(!jwt)return{ok:false,erro:"O robô do OneDrive exige o login seguro — saia e entre de novo no sistema."};
+  const ctrl=new AbortController();const lim=setTimeout(()=>ctrl.abort(),acao==="buscar"?125000:30000);
+  try{
+    const r=await fetch(OD_FUNC_URL+"/api",{method:"POST",signal:ctrl.signal,headers:{"Content-Type":"application/json",Authorization:"Bearer "+jwt,apikey:SUPABASE_KEY},body:JSON.stringify({acao,...dados})});
+    if(r.status===404){const t=await r.text().catch(()=>"");if(!/rota não encontrada/.test(t))return{ok:false,naoInstalado:true,erro:"O robô do OneDrive ainda não foi instalado no Supabase."};}
+    const j=await r.json().catch(()=>null);
+    return j||{ok:false,erro:"Resposta inválida do robô do OneDrive ("+r.status+")."};
+  }catch(e){return{ok:false,erro:e&&e.name==="AbortError"?"O robô demorou para responder — ele continua trabalhando; confira daqui a pouco.":"Sem conexão com o robô do OneDrive."};}
+  finally{clearTimeout(lim);}
+}
 async function igApi(acao,dados={}){
   // Administrador: login do Supabase. Colaborador: login próprio do sistema (envia o id do colaborador).
   let jwt="",colab="";
@@ -10021,6 +10035,18 @@ $$);`;
 }
 
 // Página exibida depois de conectar (abre fora do sistema, inclusive para o cliente)
+function OdConexaoResultado(){
+  const q=new URLSearchParams(window.location.search);const st=q.get("od_conexao"),u=q.get("u")||"",m=q.get("m")||"";
+  const ok=st==="ok";
+  return(<div style={{minHeight:"100vh",display:"flex",alignItems:"center",justifyContent:"center",padding:20,background:"linear-gradient(135deg,#e0f2fe,#eef2ff)",fontFamily:"'Plus Jakarta Sans',system-ui,sans-serif"}}>
+    <div style={{background:"#fff",borderRadius:20,padding:"30px 26px",maxWidth:440,width:"100%",textAlign:"center",boxShadow:"0 20px 60px rgba(15,23,42,.12)"}}>
+      <div style={{fontSize:40}}>{ok?"☁️":st==="negado"?"🙅":"⚠️"}</div>
+      <div style={{fontSize:20,fontWeight:900,color:"#0f172a",marginTop:6}}>{ok?"OneDrive conectado!":st==="negado"?"Conexão cancelada":"Não foi possível conectar"}</div>
+      <div style={{fontSize:14,color:"#475569",marginTop:8,lineHeight:1.55}}>{ok?<>O robô agora pode <b>ler</b> as pastas cadastradas{u?<> da conta <b>{u}</b></>:null}. Ele não altera nem apaga nada no seu OneDrive.</>:st==="negado"?"A permissão não foi concedida.":(m||"Tente de novo.")}</div>
+      <button onClick={()=>{window.location.href=window.location.pathname;}} style={{marginTop:18,padding:"10px 20px",borderRadius:10,border:"none",background:"#0284c7",color:"#fff",fontWeight:800,fontSize:14,cursor:"pointer"}}>Voltar ao sistema</button>
+    </div>
+  </div>);
+}
 function IgConexaoResultado(){
   const q=new URLSearchParams(window.location.search);
   const st=q.get("ig_conexao"),u=q.get("u")||"",c=q.get("c")||"",m=q.get("m")||"";
@@ -10292,6 +10318,57 @@ function IgArquivoMensal({ig,atualizar,toast,contaDe,userName}){
         </div>
         {prog&&<div style={{fontWeight:700,color:"#4f46e5"}}>⏳ {prog}</div>}
         <div style={{fontSize:11.5,color:"var(--text4)"}}>Só arquivos de posts publicados são apagados, e nunca os que outro post (como uma republicação) ainda usa. Posts em produção, aprovação ou agendados não são afetados.</div>
+      </div>
+    </Modal>
+  </>);
+}
+
+// ── Painel do robô do OneDrive (administrador) ──────────────────────
+function IgOneDrivePainel({ig,toast}){
+  const [open,setOpen]=React.useState(false);const [st,setSt]=React.useState(null);const [busy,setBusy]=React.useState("");
+  const carregar=async()=>{const r=await odApi("estado");setSt(r);};
+  React.useEffect(()=>{if(open)carregar();},[open]);
+  const conectar=async()=>{setBusy("conectar");const r=await odApi("link-conexao");setBusy("");if(r.ok&&r.url)window.location.href=r.url;else toast("⚠️ "+(r.erro||"Falha ao gerar o link."),"err",8000);};
+  const desconectar=async()=>{if(!window.confirm("Desconectar o OneDrive? O robô para de importar até conectar de novo."))return;setBusy("desc");const r=await odApi("desconectar");setBusy("");if(!r.ok)toast("⚠️ "+r.erro,"err");carregar();};
+  const buscar=async()=>{setBusy("buscar");const r=await odApi("buscar");setBusy("");
+    if(!r.ok){toast("⚠️ "+(r.erro||"Falha na busca."),"err",8000);return;}
+    const x=r.resultado||{};toast(x.erros?.length?"⚠️ Busca com problemas — veja o painel.":"☁️ "+(x.importados||0)+" imagem(ns) importada(s)"+(x.atualizados?" · "+x.atualizados+" legenda(s) atualizada(s)":"")+(x.pendente?" · ainda há mais, continua na próxima rodada":"")+".",x.erros?.length?"warn":"ok",8000);carregar();};
+  const existentes=async(c)=>{if(!window.confirm("Importar também as imagens que JÁ estão na pasta “"+c.onedrive.nome+"”? Cada imagem vira um post em aprovação."))return;
+    const r=await odApi("importar-existentes",{pastaId:c.onedrive.itemId});toast(r.ok?"Feito: elas entram na próxima busca (clique em Buscar agora para já trazer).":"⚠️ "+r.erro,r.ok?"ok":"err",8000);carregar();};
+  const ligadas=(ig.contas||[]).filter(c=>c.ativa!==false&&c.onedrive?.itemId);
+  const res=st?.ultimoResultado;const fmt=(d)=>d?new Date(d).toLocaleString("pt-BR",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"}):"—";
+  const chip=(bg,c,t)=><span style={{padding:"5px 10px",borderRadius:9,background:bg,color:c,fontWeight:800}}>{t}</span>;
+  return(<>
+    <Btn onClick={()=>setOpen(true)} v="ghost" sz="sm">☁️ OneDrive</Btn>
+    <Modal open={open} onClose={()=>!busy&&setOpen(false)} title="☁️ Robô do OneDrive" width={600} fecharFora={!busy}>
+      <div style={{fontSize:12.5,color:"var(--text2)",lineHeight:1.55,display:"flex",flexDirection:"column",gap:12}}>
+        <div>A cada 15 minutos o robô olha as pastas cadastradas no <b>Kit da Marca</b> de cada conta. Cada imagem nova vira um post em <b>Aguardando aprovação</b>, com a legenda da planilha (ou do .txt com o mesmo nome) e o rodapé padrão. Ele só <b>lê</b> o OneDrive.</div>
+        {!st?<div>Carregando…</div>:st.naoInstalado||st.ok===false?<div style={{color:"#b91c1c",fontWeight:700}}>⚠️ {st.erro}</div>:<>
+          <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center"}}>
+            {!st.configurado?chip("#fee2e2","#b91c1c","Faltam os segredos MS_CLIENT_ID/MS_CLIENT_SECRET"):!st.tabela?chip("#fee2e2","#b91c1c","Rode o SQL do robô do OneDrive"):st.conectado?chip("#dcfce7","#15803d","✓ Conectado"+(st.email?" — "+st.email:"")):chip("#fef3c7","#92400e","Não conectado")}
+            {st.diasSegredo!=null&&st.diasSegredo<=30&&chip("#fee2e2","#b91c1c",st.diasSegredo<0?"O segredo do aplicativo Microsoft VENCEU":"O segredo do aplicativo Microsoft vence em "+st.diasSegredo+" dia(s)")}
+          </div>
+          {st.erro&&<div style={{color:"#b91c1c",fontWeight:700}}>⚠️ {st.erro}</div>}
+          <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
+            {st.admin&&st.configurado&&st.tabela&&<Btn onClick={conectar} disabled={!!busy} sz="sm" col="#0284c7">{st.conectado?"Reconectar":"Conectar OneDrive"}</Btn>}
+            {st.conectado&&<Btn onClick={buscar} disabled={!!busy} sz="sm" col="#4f46e5">{busy==="buscar"?"Buscando…":"Buscar agora"}</Btn>}
+            {st.admin&&st.conectado&&<Btn onClick={desconectar} disabled={!!busy} v="ghost" sz="sm">Desconectar</Btn>}
+            <a href="/modelos/modelo-legendas-onedrive.xlsx" download style={{alignSelf:"center",fontSize:12,fontWeight:800,color:"#15803d"}}>⬇ Modelo de planilha de legendas</a>
+          </div>
+          <div>
+            <b>Pastas ligadas ({ligadas.length})</b>{!ligadas.length&&<span style={{color:"var(--text4)"}}> — cadastre em 👤 Contas → Kit da marca → Pasta do OneDrive.</span>}
+            {ligadas.map(c=>{const e=(st.pastas||[]).find(p=>p.pasta_id===c.onedrive.itemId);return(<div key={c.id} style={{display:"flex",gap:8,alignItems:"center",padding:"6px 0",borderTop:"1px solid var(--border)",flexWrap:"wrap"}}>
+              <span style={{fontWeight:800}}>{c.nome}</span><span style={{color:"var(--text3)"}}>📁 {c.onedrive.nome}</span>
+              {e?.ultimo_erro?<span style={{color:"#b91c1c",fontWeight:700}}>⚠️ {e.ultimo_erro}</span>:e?.importar_existentes?<span style={{color:"#0369a1"}}>importando as antigas…</span>:<span style={{color:"#15803d"}}>✓</span>}
+              {st.admin&&st.conectado&&<button onClick={()=>existentes(c)} style={{marginLeft:"auto",border:"1px solid var(--border2)",background:"var(--bg3)",borderRadius:7,padding:"2px 8px",fontSize:11,cursor:"pointer",fontFamily:"inherit"}}>importar as que já estão na pasta</button>}
+            </div>);})}
+          </div>
+          {res&&<div style={{background:"var(--bg3)",borderRadius:9,padding:"8px 10px"}}>
+            <div><b>Última busca:</b> {fmt(res.quando)} ({res.motivo}) — {res.importados||0} importada(s){res.atualizados?", "+res.atualizados+" legenda(s) atualizada(s)":""}{res.pendente?" · continua na próxima":""}</div>
+            {(res.erros||[]).map((t,i)=><div key={"e"+i} style={{color:"#b91c1c"}}>❌ {t}</div>)}
+            {(res.avisos||[]).slice(0,12).map((t,i)=><div key={"a"+i} style={{color:"#92400e"}}>⚠️ {t}</div>)}
+          </div>}
+        </>}
       </div>
     </Modal>
   </>);
@@ -10996,7 +11073,15 @@ function IgPostEditor({open,post,novo,contas,collaborators,companies,posts,userN
               {!publicado&&(f.midias||[]).length>0&&<div style={{marginTop:8}}><IgChecagem f={f}/></div>}
             </div>
             <div>
-              <span style={lbl}>Legenda {f.tipo==="story"&&<span style={{textTransform:"none",fontWeight:600}}>(Story não tem legenda — use como texto de apoio)</span>}</span>
+              <span style={{...lbl,display:"flex",justifyContent:"space-between",gap:8}}><span>Legenda {f.tipo==="story"&&<span style={{textTransform:"none",fontWeight:600}}>(Story não tem legenda — use como texto de apoio)</span>}</span>
+                {!publicado&&<button type="button" onClick={async()=>{
+                  const linhas=[`Escreva uma legenda de Instagram (${(IG_TIPO[f.tipo]||IG_TIPO.feed).l}) para a empresa "${conta?.nome||""}", em português do Brasil, a partir da imagem anexada.`,
+                    conta?.descricao?"Sobre a empresa: "+conta.descricao:"",conta?.atencao?"Regras obrigatórias: "+conta.atencao:"",
+                    "Tom próximo e profissional, até uns 600 caracteres, com uma chamada para ação. Não invente preços, datas ou promoções que não estejam na imagem.",
+                    "Não inclua hashtags nem endereço/WhatsApp — eles são adicionados depois."].filter(Boolean);
+                  const ok=await igCopiar(linhas.join("\n\n"));toast(ok?"📋 Pedido copiado. Cole no Claude ou no ChatGPT e anexe a imagem do post.":"⚠️ Não consegui copiar.",ok?"ok":"err",7000);
+                }} title="Copia um pedido pronto (com o Kit da Marca) para colar num assistente de IA junto com a imagem" style={{border:"none",background:"none",color:"#4f46e5",fontWeight:800,fontSize:10.5,cursor:"pointer",textTransform:"none",fontFamily:"inherit",padding:0}}>📋 Copiar pedido de legenda</button>}
+              </span>
               <textarea value={f.legenda||""} onChange={e=>up("legenda",e.target.value)} rows={6} placeholder="Escreva a legenda…" style={{...inp,resize:"vertical",lineHeight:1.45}}/>
             </div>
             <div>
@@ -11253,6 +11338,26 @@ function IgLogos({logos,editavel,onMudar,toast}){
   </div>);
 }
 // Bloco do cadastro da conta
+function IgPastaOneDrive({c,upd,toast,inp,lbl}){
+  const [link,setLink]=React.useState(c.onedrive?.link||"");const [busy,setBusy]=React.useState(false);
+  const ligada=!!(c.onedrive?.itemId&&c.onedrive.link===link.trim());
+  const verificar=async()=>{
+    if(!link.trim())return;
+    setBusy(true);const r=await odApi("verificar-pasta",{link:link.trim(),contaId:c.id});setBusy(false);
+    if(!r.ok){toast("⚠️ "+(r.erro||"Não consegui verificar a pasta."),"err",9000);return;}
+    upd(c.id,"onedrive",{link:link.trim(),driveId:r.pasta.driveId,itemId:r.pasta.itemId,nome:r.pasta.nome,verificadoEm:new Date().toISOString()});
+    toast("☁️ Pasta “"+r.pasta.nome+"” ligada. Imagens colocadas nela a partir de agora viram posts em aprovação. Clique em Salvar contas.","ok",9000);
+  };
+  return(<div>
+    <span style={lbl}>☁️ Pasta do OneDrive (imagens novas viram posts)</span>
+    <div style={{display:"flex",gap:6}}>
+      <input value={link} onChange={e=>setLink(e.target.value)} placeholder="OneDrive → Compartilhar → Copiar link" style={{...inp,flex:1,minWidth:0}}/>
+      <button type="button" onClick={verificar} disabled={busy||!link.trim()||ligada} style={{border:"1px solid #7dd3fc",background:ligada?"#f0fdf4":"#e0f2fe",color:ligada?"#15803d":"#0369a1",borderRadius:8,padding:"0 10px",fontSize:11.5,fontWeight:800,cursor:busy||ligada?"default":"pointer",fontFamily:"inherit",whiteSpace:"nowrap"}}>{busy?"Verificando…":ligada?"✓ ligada":"Verificar"}</button>
+    </div>
+    {ligada&&<div style={{fontSize:11,color:"#15803d",marginTop:3,display:"flex",gap:8,alignItems:"center"}}>Ligada à pasta “{c.onedrive.nome}”.<button type="button" onClick={()=>{setLink("");upd(c.id,"onedrive",null);}} style={{border:"none",background:"none",color:"#b91c1c",cursor:"pointer",fontSize:11,fontWeight:700,padding:0,fontFamily:"inherit"}}>desligar</button></div>}
+    {!ligada&&c.onedrive?.itemId&&<div style={{fontSize:11,color:"#b45309",marginTop:3}}>O link mudou — clique em Verificar para ligar a nova pasta.</div>}
+  </div>);
+}
 function IgKitCadastro({c,upd,toast,inp,lbl}){
   const [aberto,setAberto]=React.useState(!!((c.logos||[]).length||c.descricao||c.atencao));
   const n=(c.logos||[]).length;
@@ -11267,6 +11372,10 @@ function IgKitCadastro({c,upd,toast,inp,lbl}){
       <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(260px,1fr))",gap:8}}>
         <div><span style={lbl}>Descrição das atividades</span><textarea value={c.descricao||""} onChange={e=>upd(c.id,"descricao",e.target.value)} rows={4} placeholder="O que a empresa faz, produtos/serviços, público, tom de voz, cores…" style={{...inp,resize:"vertical",lineHeight:1.45}}/></div>
         <div><span style={{...lbl,color:"#b45309"}}>⚠️ Pontos de atenção</span><textarea value={c.atencao||""} onChange={e=>upd(c.id,"atencao",e.target.value)} rows={4} placeholder="Ex.: não usar a logo antiga; não citar preços; sempre colocar o WhatsApp; evitar fundo vermelho…" style={{...inp,resize:"vertical",lineHeight:1.45,borderColor:c.atencao?"#fcd34d":undefined,background:c.atencao?"#fffbeb":undefined}}/></div>
+      </div>
+      <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(260px,1fr))",gap:8}}>
+        <IgPastaOneDrive c={c} upd={upd} toast={toast} inp={inp} lbl={lbl}/>
+        <div><span style={lbl}>Rodapé padrão (entra no fim das legendas importadas)</span><textarea value={c.rodape||""} onChange={e=>upd(c.id,"rodape",e.target.value)} rows={3} placeholder="📍 Endereço · WhatsApp (11) 9…" style={{...inp,resize:"vertical",lineHeight:1.45}}/></div>
       </div>
     </div>}
   </div>);
@@ -12548,6 +12657,8 @@ function InstagramPage({toast,data,myCollab,isAdmin,userName}){
             {p.status!=="publicado"&&igAuto(p,c)&&!at&&!["erro","processando","publicando"].includes(igRobo(p).estado)&&<span title={"Publica sozinho em @"+c.conexao.username} style={{fontSize:10,fontWeight:800,color:"#4338ca",background:"#eef2ff",borderRadius:20,padding:"1px 7px"}}>🤖 automático</span>}
             {temAlerta(p)&&<span title={(alertasMap[p.id]||p.alertas||[]).join(" · ")} style={{fontSize:10,fontWeight:800,color:"#b91c1c",background:"#fee2e2",border:"1px solid #fca5a5",borderRadius:20,padding:"1px 7px"}}>🛡 conta errada?</span>}
             {p.status==="agendado"&&!c?.conexao&&<span style={{fontSize:10,fontWeight:800,color:"#9a3412",background:"#fff7ed",borderRadius:20,padding:"1px 7px"}}>🔌 conta desconectada</span>}
+            {p.origem==="onedrive"&&p.status!=="publicado"&&<span title={"Importado do OneDrive"+(p.od?.nomeGrupo?": "+p.od.nomeGrupo:"")} style={{fontSize:10,fontWeight:800,color:"#0369a1",background:"#e0f2fe",borderRadius:20,padding:"1px 7px"}}>☁️ OneDrive</span>}
+            {p.od?.semLegenda&&p.legenda===p.od.legendaAuto&&p.status!=="publicado"&&<span title="A planilha/arquivo .txt não tinha legenda para esta imagem" style={{fontSize:10,fontWeight:800,color:"#92400e",background:"#fef3c7",borderRadius:20,padding:"1px 7px"}}>✍️ falta legenda</span>}
             {p.status==="agendado"&&c?.conexao&&(p.midias||[]).length>0&&<button onClick={e=>{e.stopPropagation();setPostar(p);}} style={{marginLeft:"auto",border:"none",background:"#4f46e5",color:"#fff",borderRadius:7,padding:"3px 9px",fontSize:10.5,fontWeight:800,cursor:"pointer",fontFamily:"inherit"}}>🚀 Publicar</button>}
             {(()=>{const fam=igFamiliaRepub(p,ig.posts);if(!fam.reps.length)return null;return<span title={p.republicadoDe?"Esta é uma republicação":"Republicado "+fam.reps.length+"×: "+fam.reps.map(x=>x.publicadoEm?new Date(x.publicadoEm).toLocaleDateString("pt-BR"):x.data?igFmtDataCurta(x.data):"sem data").join(", ")} style={{fontSize:10.5,fontWeight:800,color:"#6d28d9",background:"#f5f3ff",borderRadius:6,padding:"1px 6px"}}>🔁{p.republicadoDe?" republicação":" "+fam.reps.length+"×"}</span>;})()}
             {p.status==="publicado"&&<button onClick={e=>{e.stopPropagation();setRepub(p);}} title="Republicar (cria um novo post com o mesmo conteúdo)" style={{marginLeft:"auto",border:"none",background:"#f5f3ff",color:"#6d28d9",borderRadius:6,padding:"1px 7px",fontSize:10.5,fontWeight:800,cursor:"pointer",fontFamily:"inherit"}}>🔁 Republicar</button>}
@@ -12677,6 +12788,7 @@ function InstagramPage({toast,data,myCollab,isAdmin,userName}){
         <div style={{width:42,height:42,borderRadius:12,background:"linear-gradient(45deg,#f9ce34,#ee2a7b,#6228d7)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:22,color:"#fff"}}>📸</div>
         <div><div className="ig-titulo" style={{fontSize:24,fontWeight:900,color:"var(--text)",lineHeight:1.1}}>Instagram</div><div style={{fontSize:12,color:"var(--text3)"}}>Planejamento e postagem · {contasAtivas.length} conta(s)</div></div>
         <div style={{marginLeft:"auto",display:"flex",gap:8,flexWrap:"wrap"}}>
+          {isAdmin&&<IgOneDrivePainel ig={ig} toast={toast}/>}
           {isAdmin&&<IgArquivoMensal ig={ig} atualizar={atualizar} toast={toast} contaDe={contaDe} userName={userName}/>}
           {isAdmin&&<IgMigrarMidias ig={ig} atualizar={atualizar} toast={toast}/>}
           <Btn onClick={()=>setContasOpen(true)} v="ghost" sz="sm">👤 Contas</Btn>
@@ -12760,6 +12872,18 @@ function InstagramAvisos({addNotification,myCollabId,toast,onNavigate}){
           const txt=`⚠️ Falha ao publicar em ${c?"@"+(c.usuario||c.nome).replace(/^@/,""):"Instagram"}: ${p.robo.erro||"erro desconhecido"}`;
           if(quem)addNotification({toId:quem,icon:"📸",page:"instagram",text:txt});
           if(quem&&quem===myCollabId)toast&&toast(txt,"err",10000);
+        }
+        // posts novos vindos do OneDrive → avisa o responsável padrão da conta (uma vez, agrupado por conta)
+        if(posts.some(p=>p.origem==="onedrive"&&p.importAvisado===false)){
+          let marcados=[];
+          await gravarMesclado(IG_ROW_ID,(rem)=>{marcados=[];const ps=Array.isArray(rem?.posts)?rem.posts:[];return{...(rem||{}),posts:ps.map(x=>{if(x.origem==="onedrive"&&x.importAvisado===false){marcados.push(x);return{...x,importAvisado:true};}return x;})};});
+          const porConta={};marcados.forEach(p=>{(porConta[p.contaId]=porConta[p.contaId]||[]).push(p);});
+          for(const [cid,lista] of Object.entries(porConta)){
+            const c=contas.find(x=>x.id===cid);const quem=c?.respPadrao||lista[0].responsavelId||"";
+            const txt=`☁️ ${lista.length} post(s) novo(s) do OneDrive aguardando aprovação em ${c?"@"+(c.usuario||c.nome).replace(/^@/,""):"Instagram"}`;
+            if(quem)addNotification({toId:quem,icon:"☁️",page:"instagram",text:txt});
+            if(quem&&quem===myCollabId)toast&&toast(txt,"ok",8000);
+          }
         }
         // automáticos: só avisa se o robô não publicou 20 min depois do horário
         const vencidos=posts.filter(p=>{
@@ -21233,7 +21357,7 @@ class ErrorBoundary extends React.Component {
     return this.props.children;
   }
 }
-ReactDOM.createRoot(document.getElementById("root")).render(<ErrorBoundary>{new URLSearchParams(window.location.search).get("ig_conexao")?<IgConexaoResultado/>:<App/>}</ErrorBoundary>);
+ReactDOM.createRoot(document.getElementById("root")).render(<ErrorBoundary>{(()=>{const q=new URLSearchParams(window.location.search);return q.get("ig_conexao")?<IgConexaoResultado/>:q.get("od_conexao")?<OdConexaoResultado/>:<App/>;})()}</ErrorBoundary>);
 </script>
 
 

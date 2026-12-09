@@ -32,7 +32,8 @@ Siga na ordem. Cada etapa tem como desfazer. **Nada aqui roda sozinho**: você d
 1. No repositório, **crie uma branch** (ex.: `melhorias-dez-2026`).
 2. Copie os arquivos deste pacote para a raiz do repositório (substituindo os que existirem):
    `index.html`, `build.mjs`, `package.json`, `package-lock.json`, `vercel.json`, `.gitignore`,
-   `README.md`, `GUIA-DE-ATUALIZACAO.md` e a pasta `sql/`. O `index.ts` (robô) não mudou.
+   `README.md`, `GUIA-DE-ATUALIZACAO.md`, `GUIA-ROBO-ONEDRIVE.md`, `onedrive.ts` e as pastas `sql/` e `modelos/`.
+   O `index.ts` (robô do Instagram) não mudou.
 3. **Apague** do repositório o código sem uso: `server.js`, `aviso-sync.js` e `MdTecGestao.html`.
 4. Envie a branch. A Vercel cria uma **prévia** (link no GitHub/Vercel) ligada ao banco de teste.
 5. **Teste na prévia** (com o usuário de teste):
@@ -68,7 +69,16 @@ Todo começo de mês: **📦 Arquivo do mês** → *Baixar ZIP* → guardar no D
 
 ---
 
-## 5. Próximos passos (quando quiser)
+## 5. Robô do OneDrive (opcional, depois das etapas acima)
+Siga o `GUIA-ROBO-ONEDRIVE.md` (registro gratuito na Microsoft, função `onedrive` no Supabase, `sql/06-robo-onedrive.sql`).
+Na lista de conferência da prévia, acrescente:
+- [ ] Conectar o OneDrive, ligar a pasta de um cliente de teste e soltar 1 imagem JPG, 1 PNG e uma subpasta com 2 imagens.
+- [ ] **Buscar agora**: os 3 posts aparecem em aprovação, com legenda da planilha + rodapé.
+- [ ] O PNG chegou convertido em JPG (abra a imagem do post).
+
+---
+
+## 6. Próximos passos (quando quiser)
 - **Fase 2 da tabela de tarefas**: depois de algumas semanas com o espelho conferindo igual, o Kanban passa a
   ler/gravar tarefa por tarefa (fim definitivo de conflitos e do documento grande).
 - **Login antigo**: quando todos os colaboradores tiverem entrado pelo login seguro, remover a regra temporária

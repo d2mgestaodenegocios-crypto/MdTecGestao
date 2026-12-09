@@ -959,8 +959,11 @@ function playSoundUrgent(){
 /* ===========================================
    SUPABASE CONFIG
    ⚠️  Substitua pelos seus valores do Supabase */
-const SUPABASE_URL = "https://mcnwrwjzxyhvdcvusurd.supabase.co";
-const SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im1jbndyd2p6eHlodmRjdnVzdXJkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzI0NTE3MDMsImV4cCI6MjA4ODAyNzcwM30.934IFBKMu3inYavz7-9bnQszOUg5DegUPKPKJJOHTNo";
+// Ambiente: o build da Vercel injeta window.__MDTEC_SUPABASE nas PRÉVIAS quando o banco de homologação
+// está configurado (variáveis SUPABASE_URL_HOMOLOG / SUPABASE_KEY_HOMOLOG). Produção usa sempre os valores abaixo.
+const _MDTEC_AMB = (typeof window !== "undefined" && window.__MDTEC_SUPABASE && window.__MDTEC_SUPABASE.url) ? window.__MDTEC_SUPABASE : null;
+const SUPABASE_URL = _MDTEC_AMB ? _MDTEC_AMB.url : "https://mcnwrwjzxyhvdcvusurd.supabase.co";
+const SUPABASE_KEY = _MDTEC_AMB ? _MDTEC_AMB.key : "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im1jbndyd2p6eHlodmRjdnVzdXJkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzI0NTE3MDMsImV4cCI6MjA4ODAyNzcwM30.934IFBKMu3inYavz7-9bnQszOUg5DegUPKPKJJOHTNo";
 // (a chave service_role NÃO fica mais no navegador — ela dava acesso total ao banco para qualquer um que abrisse o código da página)
 
 /* -- Cliente Supabase (via CDN) -- */
@@ -1296,9 +1299,33 @@ function FeedAtividades({onAbrir,tarefas,collaborators}){
   </div>);
 }
 
-function useSharedData() {
+// ── Espelho das tarefas na tabela "tarefas" (uma linha por tarefa) — fase 1 da migração ──
+// O documento (app_data linha 1) continua sendo a fonte da verdade. Depois de cada save bem-sucedido,
+// as tarefas que mudaram são copiadas para a tabela. Falha no espelho NUNCA afeta o sistema:
+// se a tabela não existir ou recusar, o espelho se desliga nesta sessão e registra no console.
+let _espelhoAtivo=true;
+async function espelharTarefas(antes,depois,ts,quem){
+  if(!_espelhoAtivo)return;
+  try{
+    const A=new Map((antes||[]).map(t=>[t.id,t]));const D=new Map((depois||[]).map(t=>[t.id,t]));
+    const mudou=[];D.forEach((t,id)=>{if(id!=null&&!deq(A.get(id),t))mudou.push({id:String(id),dados:t,atualizado_em:ts,atualizado_por:quem||null,excluida:false});});
+    const sairam=[...A.keys()].filter(id=>id!=null&&!D.has(id)).map(String);
+    for(let i=0;i<mudou.length;i+=200){const{error}=await sb.from("tarefas").upsert(mudou.slice(i,i+200));if(error)throw error;}
+    for(let i=0;i<sairam.length;i+=100){const{error}=await sb.from("tarefas").update({excluida:true,atualizado_em:ts,atualizado_por:quem||null}).in("id",sairam.slice(i,i+100));if(error)throw error;}
+  }catch(e){
+    // tabela inexistente / sem permissão → desliga nesta sessão; falha de rede passageira → só pula esta vez
+    const cod=String((e&&(e.code||e.status))||""),msg=String((e&&e.message)||e);
+    if(/^(42P01|42501|PGRST20\d|PGRST301|401|403|404)$/.test(cod)||/does not exist|permission denied|schema cache/i.test(msg))_espelhoAtivo=false;
+    console.warn("[espelho tarefas]"+(_espelhoAtivo?" falhou (tenta no próximo save):":" desligado nesta sessão:"),cod||msg);
+  }
+}
+
+// ativo=false (ninguém logado, ou link de convidado): NÃO baixa nem grava o documento principal.
+// Antes, a tela de login e o link de convidado baixavam tudo (tarefas, colaboradores, e-mails) sem login.
+function useSharedData(ativo = true) {
   const [data, setRaw] = useState(SEED);
   const [synced, setSynced] = useState(false);
+  const ativoRef = useRef(ativo); ativoRef.current = ativo;
   const baseRef = useRef(null);          // último estado do servidor já incorporado (base da mescla)
   const lastKnownTs = useRef(0);         // carimbo (_savedAt) mais recente já visto
   const pendingSave = useRef(null);
@@ -1452,6 +1479,7 @@ function useSharedData() {
       }, baseSnap);
       myLastSave.current = toSave._savedAt;
       failCount.current = 0;
+      espelharTarefas(baseSnap && baseSnap.tasks, toSave.tasks, toSave._savedAt, me); // não espera: não atrasa o save
       baseRef.current = toSave;
       lastKnownTs.current = toSave._savedAt;
       // mostra na tela o que veio de outras pessoas e reaplica por cima o que editei durante o save
@@ -1504,6 +1532,13 @@ function useSharedData() {
   }
 
   useEffect(() => {
+    if (!ativo) {
+      // saiu (ou nunca entrou): limpa o que estava na memória e não escuta nada
+      baseRef.current = null; latestStateRef.current = null; latestBaseRef.current = null; lastKnownTs.current = 0;
+      if (pendingSave.current) { clearTimeout(pendingSave.current); pendingSave.current = null; }
+      setRaw(SEED); setSynced(false);
+      return;
+    }
     load();
     const channel = sb
       .channel("app_data_changes")
@@ -1511,7 +1546,8 @@ function useSharedData() {
         (payload) => { const np = payload.new?.payload; if (np && Array.isArray(np.tasks)) aplicarRemoto(np); else checar(); })
       .subscribe();
 
-    // Rede de segurança: se o realtime cair (computador dormiu, Wi-Fi oscilou), confere a cada 30s e ao voltar para a aba
+    // Rede de segurança: se o realtime cair (computador dormiu, Wi-Fi oscilou), confere a cada 45s e ao voltar para a aba/foco.
+    // O tempo real continua instantâneo; esta consulta é só reserva (antes era a cada 8s em cada aba aberta).
     const checar = async () => {
       try {
         const { data: r } = await sb.from("app_data").select("ts:payload->>_savedAt").eq("id", 1).maybeSingle();
@@ -1522,7 +1558,7 @@ function useSharedData() {
         }
       } catch (e) {}
     };
-    const iv = setInterval(checar, 8000);
+    const iv = setInterval(checar, 45000);
     const onVis = () => { if (document.visibilityState === "visible") checar(); };
     document.addEventListener("visibilitychange", onVis);
     window.addEventListener("focus", checar);
@@ -1532,12 +1568,13 @@ function useSharedData() {
       document.removeEventListener("visibilitychange", onVis);
       window.removeEventListener("focus", checar);
     };
-  }, [load]);
+  }, [load, ativo]);
 
   const setData = useCallback((updater, _deletedIds=[]) => {
     setRaw(prev => {
       const next = typeof updater === "function" ? updater(prev) : updater;
       if (next === prev) return prev; // nada mudou (ex.: rotinas automáticas): não grava o documento inteiro à toa
+      if (!ativoRef.current || !latestStateRef.current) return next; // sem login ou antes de carregar: nunca grava
       latestStateRef.current = next;
       armSave(300);
       return next;
@@ -9747,6 +9784,35 @@ async function igGuardarNoStorage(arquivo,pasta,id,ext,mime){
     return url?{url,storage:path}:{erro:"o Storage não devolveu o link público"};
   }catch(e){return{erro:(e&&e.message)||String(e)};}
 }
+// ── Miniaturas: saem de dentro dos posts (linha 24) e vão para o Storage ──
+// Cada miniatura em texto (data:) é enviada UMA vez (cache por conteúdo); depois, na gravação, o campo
+// "thumb" passa a ter o link. Se o Storage falhar, a miniatura continua como estava (nada quebra).
+const igThumbCache=new Map(); // dataUrl → url pública
+const igEhThumbTexto=(v)=>typeof v==="string"&&v.startsWith("data:image/");
+function igColetarThumbs(obj,out=new Set()){
+  if(Array.isArray(obj)){obj.forEach(x=>igColetarThumbs(x,out));return out;}
+  if(obj&&typeof obj==="object")for(const k in obj){const v=obj[k];if(k==="thumb"&&igEhThumbTexto(v))out.add(v);else if(v&&typeof v==="object")igColetarThumbs(v,out);}
+  return out;
+}
+async function igPrepararThumbs(obj,aoAvancar){
+  const lista=[...igColetarThumbs(obj)].filter(t=>!igThumbCache.has(t));let feitos=0,falhas=0;
+  for(const t of lista){
+    try{const mime=(t.match(/^data:([^;,]+)/)||[])[1]||"image/jpeg";
+      // limite de 8 s por miniatura: Storage lento não pode segurar o salvamento do post
+      const st=await Promise.race([igGuardarNoStorage(await igDataUrlParaBlob(t),"miniaturas",igNovoMidiaId(),igExt("",mime,"jpg"),mime),new Promise(r=>setTimeout(()=>r({erro:"tempo esgotado"}),8000))]);
+      if(st.url)igThumbCache.set(t,st.url);else falhas++;}catch(e){falhas++;}
+    feitos++;aoAvancar&&aoAvancar(feitos,lista.length);
+  }
+  return{total:lista.length,falhas};
+}
+function igTrocarThumbs(obj){
+  if(Array.isArray(obj)){let mudou=false;const r=obj.map(x=>{const y=igTrocarThumbs(x);if(y!==x)mudou=true;return y;});return mudou?r:obj;}
+  if(obj&&typeof obj==="object"){let r=obj;for(const k in obj){const v=obj[k];let nv=v;
+      if(k==="thumb"&&igEhThumbTexto(v)&&igThumbCache.has(v))nv=igThumbCache.get(v);else if(v&&typeof v==="object")nv=igTrocarThumbs(v);
+      if(nv!==v){if(r===obj)r={...obj};r[k]=nv;}}
+    return r;}
+  return obj;
+}
 // Envia uma mídia e devolve {id,tipo,thumb,nome,url?,w,h}
 async function igEnviarMidia(file){
   const ehVideo=(file.type||"").startsWith("video/");
@@ -9786,7 +9852,7 @@ async function igCarregarMidia(m){
   try{const{data:row}=await sb.from("app_data").select("payload").eq("id",m.id).maybeSingle();const d=row?.payload?.data||"";if(d){igMidiaCache.set(m.id,d);igIdb.set(String(m.id),d);}return d;}catch(e){return"";}
 }
 async function igApagarMidia(m){
-  try{if(m.storage&&sb.storage)await sb.storage.from("instagram").remove([m.storage]);}catch(e){}
+  try{if(m.storage&&sb.storage)await sb.storage.from("instagram").remove([m.storage]);}catch(e){} // miniatura fica (pode ser compartilhada; ~10 KB)
   try{if(!m.url)await sb.from("app_data").delete().eq("id",m.id);}catch(e){}
   igMidiaCache.delete(m.id);igIdb.del(String(m.id));
 }
@@ -9997,7 +10063,7 @@ function IgMigrarMidias({ig,atualizar,toast}){
   const [prog,setProg]=React.useState({feito:0,total:0});
   const [linhas,setLinhas]=React.useState(null); // ids de mídias que ainda estão no banco
   const add=(t)=>setLog(l=>[...l,t]);
-  const lista=igMidiasDoModulo(ig);
+  const lista=React.useMemo(()=>igMidiasDoModulo(ig),[ig]);
   const semLink=[...new Map(lista.filter(x=>!x.m.url&&!x.m.arquivadoEm).map(x=>[Number(x.m.id),x])).values()];
   const comLink=new Set(lista.filter(x=>x.m.url&&x.m.storage).map(x=>Number(x.m.id)));
   const conferirBanco=async()=>{
@@ -10059,10 +10125,20 @@ function IgMigrarMidias({ig,atualizar,toast}){
     for(let i=0;i<ids.length;i+=20){const lote=ids.slice(i,i+20);const{error}=await sb.from("app_data").delete().in("id",lote);if(error){add("❌ Erro ao apagar: "+error.message);break;}apagadas+=lote.length;lote.forEach(id=>{igMidiaCache.delete(id);igIdb.del(String(id));});}
     add("🧹 "+apagadas+" mídia(s) apagadas do banco.");await conferirBanco();setRodando(false);
   };
+  const nThumbs=React.useMemo(()=>igColetarThumbs([ig.posts,ig.contas]).size,[ig]);
+  const migrarThumbs=async()=>{
+    if(rodando)return;setRodando(true);
+    try{
+      const r=await igPrepararThumbs([ig.posts,ig.contas],(f,t)=>setProg({feito:f,total:t}));
+      const ok=await atualizar(d=>({...d,posts:igTrocarThumbs(d.posts),contas:igTrocarThumbs(d.contas)}),"⚠️ As miniaturas foram enviadas, mas não consegui gravar os links. Rode de novo.");
+      add(ok?"🖼 "+(r.total-r.falhas)+" miniatura(s) passaram para o Storage"+(r.falhas?" ("+r.falhas+" com problema; continuam funcionando como estavam)":"")+".":"❌ Links das miniaturas não gravados.");
+    }catch(e){add("❌ "+((e&&e.message)||e));}
+    setProg({feito:0,total:0});setRodando(false);
+  };
   const noBanco=linhas||[];const limpaveis=noBanco.filter(id=>comLink.has(id)).length;
   const referenciadas=new Set(lista.map(x=>Number(x.m.id)));const orfas=noBanco.filter(id=>!referenciadas.has(id)).length;
   return(<>
-    <Btn onClick={()=>setOpen(true)} v="ghost" sz="sm">🗄 Mídias{semLink.length?" ("+semLink.length+" no banco)":""}</Btn>
+    <Btn onClick={()=>setOpen(true)} v="ghost" sz="sm">🗄 Mídias{semLink.length?" ("+semLink.length+" no banco)":nThumbs?" (miniaturas)":""}</Btn>
     <Modal open={open} onClose={()=>!rodando&&setOpen(false)} title="🗄 Mover mídias para o Storage" width={560} fecharFora={!rodando}>
       <div style={{fontSize:12.5,color:"var(--text2)",lineHeight:1.55,display:"flex",flexDirection:"column",gap:10}}>
         <div>Imagens, vídeos e logos guardados <b>dentro do banco</b> deixam o sistema lento. Esta ferramenta copia cada arquivo para o Storage (bucket <code>instagram</code>), confere e liga o link no post.</div>
@@ -10074,7 +10150,9 @@ function IgMigrarMidias({ig,atualizar,toast}){
         <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
           <Btn onClick={migrar} disabled={rodando||!semLink.length} sz="sm" col="#4f46e5">{rodando&&prog.total?"Copiando "+prog.feito+"/"+prog.total+"…":"Etapa 1 — Copiar para o Storage"}</Btn>
           <Btn onClick={limpar} disabled={rodando||!limpaveis} v="ghost" sz="sm">Etapa 2 — Apagar do banco ({limpaveis})</Btn>
+          <Btn onClick={migrarThumbs} disabled={rodando||!nThumbs} v="ghost" sz="sm">{rodando&&prog.total&&!semLink.length?"Miniaturas "+prog.feito+"/"+prog.total+"…":"Etapa 3 — Miniaturas ("+nThumbs+")"}</Btn>
         </div>
+        <div style={{fontSize:11.5,color:"var(--text4)"}}>Etapa 3: as miniaturas guardadas dentro da lista de posts deixam o Marketing pesado a cada salvamento. Esta etapa as move para o Storage. Pode rodar a qualquer momento.</div>
         {log.length>0&&<div style={{maxHeight:200,overflowY:"auto",background:"var(--bg3)",borderRadius:9,padding:"8px 10px",fontSize:12}}>{log.map((t,i)=><div key={i}>{t}</div>)}</div>}
       </div>
     </Modal>
@@ -10237,9 +10315,9 @@ function useInstagramData(toast){
     // linha grande pode chegar sem o conteúdo pelo tempo real: aí busca no banco
     const buscar=async()=>{try{const{data:r}=await sb.from("app_data").select("ts:payload->>_savedAt").eq("id",IG_ROW_ID).maybeSingle();const ts=Number(r?.ts||0);if(ts&&ts>ultTsRef.current){const{data:row}=await sb.from("app_data").select("payload").eq("id",IG_ROW_ID).maybeSingle();if(ok&&row?.payload)aplicar(row.payload);}}catch(e){}};
     const ch=sb.channel("instagram_mod").on("postgres_changes",{event:"*",schema:"public",table:"app_data",filter:`id=eq.${IG_ROW_ID}`},pl=>{const np=pl.new?.payload;if(np&&Array.isArray(np.posts))aplicar(np);else buscar();}).subscribe();
-    const iv=setInterval(buscar,10000);
-    const vis=()=>{if(document.visibilityState==="visible")buscar();};document.addEventListener("visibilitychange",vis);
-    return()=>{ok=false;clearInterval(iv);document.removeEventListener("visibilitychange",vis);try{sb.removeChannel(ch);}catch(e){}};
+    const iv=setInterval(buscar,45000); // reserva do tempo real (antes 10s em cada aba)
+    const vis=()=>{if(document.visibilityState==="visible")buscar();};document.addEventListener("visibilitychange",vis);window.addEventListener("focus",buscar);
+    return()=>{ok=false;clearInterval(iv);document.removeEventListener("visibilitychange",vis);window.removeEventListener("focus",buscar);try{sb.removeChannel(ch);}catch(e){}};
   },[]);
   // Aplica a alteração sobre a versão mais nova do banco (não perde o que outra pessoa salvou)
   // As gravações desta aba vão em FILA (uma de cada vez, na ordem dos cliques). Antes, o salvamento
@@ -10550,14 +10628,20 @@ const igNorm=(t)=>String(t||"").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/
 const IG_SUFIXOS=/\b(ltda|me|eireli|epp|s a|sa|ss|mei|cia|comercio|servicos|solucoes|e|de|da|do|das|dos)\b/g;
 const igHashCache=new Map();
 // dHash 9x8 da miniatura → 64 bits (imagens iguais ou muito parecidas ficam com distância pequena)
-function igHashImg(src){
-  if(!src)return Promise.resolve("");
-  if(igHashCache.has(src))return Promise.resolve(igHashCache.get(src));
+async function igHashImg(src){
+  if(!src)return "";
+  if(igHashCache.has(src))return igHashCache.get(src);
+  let local=src,temp=false;
+  if(/^https?:/i.test(src)){try{const r=await fetch(src);if(!r.ok)return "";local=URL.createObjectURL(await r.blob());temp=true;}catch(e){return "";}}
+  const h=await igHashImgLocal(local);if(temp)URL.revokeObjectURL(local);
+  if(h)igHashCache.set(src,h);return h;
+}
+function igHashImgLocal(src){
   return new Promise(res=>{const img=new Image();img.onload=()=>{try{const cv=document.createElement("canvas");cv.width=9;cv.height=8;const cx=cv.getContext("2d");cx.drawImage(img,0,0,9,8);const d=cx.getImageData(0,0,9,8).data;let bits="";
     for(let y=0;y<8;y++)for(let x=0;x<8;x++){const i=(y*9+x)*4,j=(y*9+x+1)*4;const a=d[i]*.299+d[i+1]*.587+d[i+2]*.114,b=d[j]*.299+d[j+1]*.587+d[j+2]*.114;bits+=a>b?"1":"0";}
     // + cor média em 4 quadrantes (evita confundir artes do mesmo modelo com cores diferentes)
     const q=[[0,0],[4,0],[0,4],[4,4]].map(([qx,qy])=>{let r=0,g=0,bb=0,n=0;for(let y=qy;y<qy+4;y++)for(let x=qx;x<qx+4;x++){const i=(y*9+x)*4;r+=d[i];g+=d[i+1];bb+=d[i+2];n++;}return[r/n,g/n,bb/n].map(v=>Math.round(v)).join(",");}).join(";");
-    const h=bits+"|"+q;igHashCache.set(src,h);res(h);}catch(e){res("");}};img.onerror=()=>res("");img.src=src;});
+    const h=bits+"|"+q;res(h);}catch(e){res("");}};img.onerror=()=>res("");img.src=src;});
 }
 const igDistHash=(a,b)=>{
   if(!a||!b)return 99;const[ba,ca]=a.split("|"),[bb,cb]=b.split("|");if(!ba||!bb||ba.length!==bb.length)return 99;
@@ -12345,7 +12429,9 @@ function InstagramPage({toast,data,myCollab,isAdmin,userName}){
     const next=igComQuando({...p,criadoPor:p.criadoPor||userName||"",criadoEm:p.criadoEm||agora,editadoEm:agora,editadoPor:userName||""});
     // mídias removidas no editor → apaga do banco
     if(antigo){const ids=new Set((next.midias||[]).flatMap(m=>[m.id,m.original&&m.original.id].filter(Boolean)));(antigo.midias||[]).filter(m=>!ids.has(m.id)&&!usadaEmOutro(m.id,next.id)).forEach(igApagarMidia);}
-    const juntar=(x)=>{
+    await igPrepararThumbs(next);
+    const juntar=(x)=>igTrocarThumbs(juntarBase(x));
+    const juntarBase=(x)=>{
       let out;
       if(!x)out={...next};
       else if(!base)out={...next};
@@ -12420,7 +12506,7 @@ function InstagramPage({toast,data,myCollab,isAdmin,userName}){
     toast("✅ Marcado como publicado!","ok");setPostar(null);setEditor(null);
   };
   // salva o cadastro sem perder a conexão gravada pelo robô
-  const salvarContas=async(lista)=>{const ok=await atualizar(d=>({...d,contas:lista.map(c=>{const resto={...c};delete resto.conexao;const r=d.contas.find(x=>x.id===c.id);return r&&r.conexao?{...resto,conexao:r.conexao}:resto;})}));if(ok){toast("💾 Contas salvas","ok");setContasOpen(false);}};
+  const salvarContas=async(lista)=>{await igPrepararThumbs(lista);const ok=await atualizar(d=>({...d,contas:igTrocarThumbs(lista).map(c=>{const resto={...c};delete resto.conexao;const r=d.contas.find(x=>x.id===c.id);return r&&r.conexao?{...resto,conexao:r.conexao}:resto;})}));if(ok){toast("💾 Contas salvas","ok");setContasOpen(false);}};
   const publicarSistema=async(p)=>{
     if(editor&&editor.id===p.id)await salvarPost(p,false);
     const r=await igApi("publicar",{postId:p.id});
@@ -13004,7 +13090,8 @@ function recAlterarSerie(tasks,grpId,rec,modelo){
 
 function App(){
   const {user,loading:authLoading,signIn,signOut} = useAuth();
-  const [data,setData,synced] = useSharedData();
+  const _ehConvidado = new URLSearchParams(window.location.search).get("guest")==="1";
+  const [data,setData,synced] = useSharedData(!!user && !authLoading && !_ehConvidado);
   // séries recorrentes sempre com as próximas semanas criadas (+ modelos Seg/Qua/Sex, Sexta e Dias úteis)
   const dataRecRef=useRef(data);dataRecRef.current=data;
   // calendário de dias fechados para o cálculo de vencimentos (Tributário/Folha/Contábil e seus cards no Kanban)
@@ -17811,7 +17898,7 @@ function makePageComponent(PAGE_CFG){
           }
         }catch(e){}
       };
-      const poll=setInterval(checar,8000);
+      const poll=setInterval(checar,45000); // reserva do tempo real (antes 8s em cada aba)
       const onVis=()=>{if(document.visibilityState==="visible")checar();};
       document.addEventListener("visibilitychange",onVis);window.addEventListener("focus",checar);
       return()=>{mounted=false;if(loadTimer)clearTimeout(loadTimer);sb.removeChannel(ch);if(_bc)_bc.removeEventListener("message",h);clearInterval(poll);document.removeEventListener("visibilitychange",onVis);window.removeEventListener("focus",checar);};

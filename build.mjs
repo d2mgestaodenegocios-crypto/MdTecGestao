@@ -38,6 +38,15 @@ if (ambiente !== "production" && hUrl && hKey) {
   console.log("✓ Ambiente: " + ambiente + " → banco de produção");
 }
 
+// 4) Versão visível no menu: número + data/hora da publicação (+ commit), gerada a cada build — assim dá para
+//    conferir se todo mundo está na versão nova.
+const quando = new Date().toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo", day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
+const commit = (process.env.VERCEL_GIT_COMMIT_SHA || "").slice(0, 7);
+const VERSAO = "147"; // número da versão: aparece como v.00.1.4.7
+const rotulo = "v.00." + VERSAO.split("").join(".") + " · " + quando + (commit ? " · " + commit : "");
+final = final.replace("<head>", "<head><script>window.__MDTEC_VERSAO=" + JSON.stringify(rotulo) + ";</script>");
+console.log("✓ " + rotulo);
+
 if (blocos === 0) throw new Error("Nenhum <script type=\"text/babel\"> encontrado — nada foi convertido.");
 if (/babel\.min\.js/.test(saida)) throw new Error("O Babel do navegador ainda está na página.");
 

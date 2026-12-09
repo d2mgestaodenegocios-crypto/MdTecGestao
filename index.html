@@ -9727,6 +9727,19 @@ function igThumbDeVideo(file){
   });
 }
 const igLerDataUrl=(file)=>new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result);r.onerror=rej;r.readAsDataURL(file);});
+const igDataUrlParaBlob=async(dataUrl)=>(await fetch(dataUrl)).blob();
+// Guarda o arquivo no Storage (bucket público "instagram"). Devolve {url,storage} ou {erro}.
+// O banco (app_data) fica só como plano B: arquivo dentro do banco pesa e deixa tudo lento.
+async function igGuardarNoStorage(arquivo,pasta,id,ext,mime){
+  if(!sb.storage)return{erro:"armazenamento de arquivos indisponível"};
+  try{
+    const path=pasta+"/"+id+"."+((ext||"bin").toLowerCase().replace(/[^a-z0-9]/g,"")||"bin");
+    const up=await sb.storage.from("instagram").upload(path,arquivo,{contentType:mime||arquivo.type||"application/octet-stream",upsert:true,cacheControl:"31536000"});
+    if(up.error)return{erro:up.error.message||String(up.error)};
+    const url=sb.storage.from("instagram").getPublicUrl(path)?.data?.publicUrl;
+    return url?{url,storage:path}:{erro:"o Storage não devolveu o link público"};
+  }catch(e){return{erro:(e&&e.message)||String(e)};}
+}
 // Envia uma mídia e devolve {id,tipo,thumb,nome,url?,w,h}
 async function igEnviarMidia(file){
   const ehVideo=(file.type||"").startsWith("video/");
@@ -9734,28 +9747,20 @@ async function igEnviarMidia(file){
   if(!ehVideo){
     const {dataUrl,w,h}=await igComprimirImagem(file);
     const thumb=await igThumbDeDataUrl(dataUrl);
-    const{error}=await sb.from("app_data").upsert({id,payload:{tipo:"ig-midia",mime:"image/jpeg",nome:(file.name||"imagem").replace(/\.[^.]+$/,"")+".jpg",data:dataUrl,em:Date.now()}});
-    if(error)throw error;
+    const nome=(file.name||"imagem").replace(/\.[^.]+$/,"")+".jpg";
+    const st=await igGuardarNoStorage(await igDataUrlParaBlob(dataUrl),"imagens",id,"jpg","image/jpeg");
     igMidiaCache.set(id,dataUrl);
-    return{id,tipo:"img",thumb,nome:(file.name||"imagem").replace(/\.[^.]+$/,"")+".jpg",w,h};
+    if(st.url)return{id,tipo:"img",thumb,nome,w,h,url:st.url,storage:st.storage};
+    const{error}=await sb.from("app_data").upsert({id,payload:{tipo:"ig-midia",mime:"image/jpeg",nome,data:dataUrl,em:Date.now()}});
+    if(error)throw error;
+    return{id,tipo:"img",thumb,nome,w,h};
   }
   const thumb=await igThumbDeVideo(file);
   const meta=await igMetaVideo(file);
   // 1º: tenta o Storage (bucket público "instagram")
-  let stErro=sb.storage?"":"armazenamento de arquivos indisponível";
-  try{
-    if(sb.storage){
-      const ext=(file.name||"video.mp4").split(".").pop().toLowerCase()||"mp4";
-      const path="videos/"+id+"."+ext;
-      const up=await sb.storage.from("instagram").upload(path,file,{contentType:file.type||"video/mp4",upsert:true});
-      if(!up.error){
-        const pub=sb.storage.from("instagram").getPublicUrl(path);
-        const url=pub?.data?.publicUrl;
-        if(url)return{id,tipo:"video",thumb,nome:file.name||"video.mp4",url,storage:path,tam:file.size,...meta};
-        stErro="o Storage não devolveu o link público";
-      }else stErro=up.error.message||String(up.error);
-    }
-  }catch(e){stErro=(e&&e.message)||String(e);}
+  const st=await igGuardarNoStorage(file,"videos",id,(file.name||"video.mp4").split(".").pop()||"mp4",file.type||"video/mp4");
+  if(st.url)return{id,tipo:"video",thumb,nome:file.name||"video.mp4",url:st.url,storage:st.storage,tam:file.size,...meta};
+  const stErro=st.erro;
   // 2º: guarda no banco (limite 12 MB)
   if(file.size>12*1024*1024)throw new Error("Vídeo com "+(file.size/1048576).toFixed(1)+" MB. O armazenamento de arquivos (bucket \"instagram\" do Supabase) não está funcionando"+(stErro?" — motivo: "+stErro:"")+". Sem ele o limite é 12 MB.");
   const dataUrl=await igLerDataUrl(file);
@@ -9961,6 +9966,107 @@ function IgConexaoResultado(){
   </div>);
 }
 
+// ── Migração única: mídias guardadas dentro do banco → Storage (bucket "instagram") ──
+// Etapa 1 (segura): baixa backup da linha 24, copia cada arquivo para o Storage, confere o tamanho
+//   e grava o link nos posts/logos. As linhas antigas do banco NÃO são apagadas.
+// Etapa 2 (separada, com confirmação): apaga do banco só as mídias que já têm link no Storage.
+function igMidiasDoModulo(d){
+  const out=[];
+  const visitar=(m,kind)=>{if(!m||typeof m!=="object")return;if(m.id!=null&&Number(m.id)>=1000000000)out.push({m,kind});if(m.original)visitar(m.original,kind);};
+  (d.posts||[]).forEach(p=>{(p.midias||[]).forEach(m=>visitar(m,"midia"));if(p.capa&&p.capa.midia)visitar(p.capa.midia,"midia");});
+  (d.contas||[]).forEach(c=>(c.logos||[]).forEach(l=>visitar(l,"logo")));
+  return out;
+}
+function igAplicarLinks(d,mapa){
+  const fix=(m)=>{if(!m||typeof m!=="object")return m;let r=m;const k=mapa[m.id];if(k&&!m.url)r={...m,url:k.url,storage:k.storage};if(m.original){const o=fix(m.original);if(o!==m.original)r={...r,original:o};}return r;};
+  return{...d,
+    posts:(d.posts||[]).map(p=>{const r={...p};if(Array.isArray(p.midias))r.midias=p.midias.map(fix);if(p.capa&&p.capa.midia)r.capa={...p.capa,midia:fix(p.capa.midia)};return r;}),
+    contas:(d.contas||[]).map(c=>c.logos?{...c,logos:c.logos.map(fix)}:c)};
+}
+function IgMigrarMidias({ig,atualizar,toast}){
+  const [open,setOpen]=React.useState(false);
+  const [rodando,setRodando]=React.useState(false);
+  const [log,setLog]=React.useState([]);
+  const [prog,setProg]=React.useState({feito:0,total:0});
+  const [linhas,setLinhas]=React.useState(null); // ids de mídias que ainda estão no banco
+  const add=(t)=>setLog(l=>[...l,t]);
+  const lista=igMidiasDoModulo(ig);
+  const semLink=[...new Map(lista.filter(x=>!x.m.url).map(x=>[Number(x.m.id),x])).values()];
+  const comLink=new Set(lista.filter(x=>x.m.url&&x.m.storage).map(x=>Number(x.m.id)));
+  const conferirBanco=async()=>{
+    const{data,error}=await sb.from("app_data").select("id,tipo:payload->>tipo").gte("id",1000000000);
+    if(error){toast("⚠️ Não consegui listar as mídias do banco: "+error.message,"err");return null;}
+    const ids=(data||[]).filter(r=>r.tipo==="ig-midia"||r.tipo==="ig-logo").map(r=>Number(r.id));setLinhas(ids);return ids;
+  };
+  React.useEffect(()=>{if(open)conferirBanco();},[open]); // eslint-disable-line
+  const migrar=async()=>{
+    if(rodando)return;setRodando(true);setLog([]);
+    try{
+      // backup da linha 24 antes de qualquer mudança
+      const{data:row,error:e0}=await sb.from("app_data").select("payload").eq("id",IG_ROW_ID).maybeSingle();
+      if(e0||!row?.payload)throw new Error("não consegui ler os dados do Marketing para o backup");
+      const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify(row.payload)],{type:"application/json"}));
+      a.download="backup-marketing-"+isoLocalHoje()+".json";document.body.appendChild(a);a.click();a.remove();
+      add("💾 Backup dos posts e contas baixado.");
+      const mapa={};let falhas=0;setProg({feito:0,total:semLink.length});
+      for(const [i,{m,kind}] of semLink.entries()){
+        try{
+          const{data:r,error}=await sb.from("app_data").select("payload").eq("id",m.id).maybeSingle();
+          if(error)throw error;
+          const du=r?.payload?.data;if(typeof du!=="string"||!du.startsWith("data:"))throw new Error("arquivo não encontrado no banco");
+          const mime=(du.match(/^data:([^;,]+)/)||[])[1]||r.payload.mime||"application/octet-stream";
+          const blob=await igDataUrlParaBlob(du);
+          const ext=(r.payload.nome||"").includes(".")?r.payload.nome.split(".").pop():(mime.split("/")[1]||"bin").replace("jpeg","jpg").replace("svg+xml","svg");
+          const pasta=kind==="logo"?"logos":mime.startsWith("video/")?"videos":"imagens";
+          const st=await igGuardarNoStorage(blob,pasta,m.id,ext,mime);
+          if(!st.url)throw new Error(st.erro);
+          // confere: o arquivo no Storage tem o mesmo tamanho do que estava no banco
+          const chk=await fetch(st.url,{method:"HEAD",cache:"no-store"});
+          const tam=Number(chk.headers.get("content-length")||0);
+          if(!chk.ok||(tam&&tam!==blob.size))throw new Error("conferência falhou (HTTP "+chk.status+", "+tam+" de "+blob.size+" bytes)");
+          mapa[m.id]=st;
+        }catch(e){falhas++;add("❌ "+(m.nome||m.id)+": "+((e&&e.message)||e));}
+        setProg({feito:i+1,total:semLink.length});
+      }
+      const n=Object.keys(mapa).length;
+      if(n){const ok=await atualizar(d=>igAplicarLinks(d,mapa),"⚠️ Os arquivos foram copiados, mas não consegui gravar os links. Rode de novo.");
+        if(!ok)throw new Error("links não gravados");}
+      add("✅ "+n+" mídia(s) copiadas para o Storage e ligadas aos posts."+(falhas?" "+falhas+" com problema (veja acima) — continuam funcionando pelo banco.":""));
+      add("ℹ️ Nada foi apagado do banco. Confira alguns posts e logos e depois use a Etapa 2.");
+      await conferirBanco();
+    }catch(e){add("❌ Parado: "+((e&&e.message)||e));toast("⚠️ Migração parada: "+((e&&e.message)||e),"err",8000);}
+    setRodando(false);
+  };
+  const limpar=async()=>{
+    const ids=(linhas||[]).filter(id=>comLink.has(id));
+    if(!ids.length){toast("Nada para limpar.","ok");return;}
+    if(!window.confirm("Apagar do banco "+ids.length+" mídia(s) que JÁ estão no Storage?\n\nOs posts e logos continuam funcionando pelo Storage. Isso não pode ser desfeito."))return;
+    setRodando(true);let apagadas=0;
+    for(let i=0;i<ids.length;i+=20){const lote=ids.slice(i,i+20);const{error}=await sb.from("app_data").delete().in("id",lote);if(error){add("❌ Erro ao apagar: "+error.message);break;}apagadas+=lote.length;lote.forEach(id=>{igMidiaCache.delete(id);igIdb.del(String(id));});}
+    add("🧹 "+apagadas+" mídia(s) apagadas do banco.");await conferirBanco();setRodando(false);
+  };
+  const noBanco=linhas||[];const limpaveis=noBanco.filter(id=>comLink.has(id)).length;
+  const referenciadas=new Set(lista.map(x=>Number(x.m.id)));const orfas=noBanco.filter(id=>!referenciadas.has(id)).length;
+  return(<>
+    <Btn onClick={()=>setOpen(true)} v="ghost" sz="sm">🗄 Mídias{semLink.length?" ("+semLink.length+" no banco)":""}</Btn>
+    <Modal open={open} onClose={()=>!rodando&&setOpen(false)} title="🗄 Mover mídias para o Storage" width={560} fecharFora={!rodando}>
+      <div style={{fontSize:12.5,color:"var(--text2)",lineHeight:1.55,display:"flex",flexDirection:"column",gap:10}}>
+        <div>Imagens, vídeos e logos guardados <b>dentro do banco</b> deixam o sistema lento. Esta ferramenta copia cada arquivo para o Storage (bucket <code>instagram</code>), confere e liga o link no post.</div>
+        <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
+          <span style={{padding:"6px 10px",borderRadius:9,background:"#fef3c7",color:"#92400e",fontWeight:800}}>{semLink.length} sem link do Storage</span>
+          <span style={{padding:"6px 10px",borderRadius:9,background:"#eef2ff",color:"#4338ca",fontWeight:800}}>{linhas?noBanco.length:"…"} arquivo(s) no banco</span>
+          {orfas>0&&<span title="Arquivos no banco que nenhum post/logo usa. Não são apagados por aqui." style={{padding:"6px 10px",borderRadius:9,background:"var(--bg3)",color:"var(--text3)",fontWeight:800}}>{orfas} sem uso</span>}
+        </div>
+        <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
+          <Btn onClick={migrar} disabled={rodando||!semLink.length} sz="sm" col="#4f46e5">{rodando&&prog.total?"Copiando "+prog.feito+"/"+prog.total+"…":"Etapa 1 — Copiar para o Storage"}</Btn>
+          <Btn onClick={limpar} disabled={rodando||!limpaveis} v="ghost" sz="sm">Etapa 2 — Apagar do banco ({limpaveis})</Btn>
+        </div>
+        {log.length>0&&<div style={{maxHeight:200,overflowY:"auto",background:"var(--bg3)",borderRadius:9,padding:"8px 10px",fontSize:12}}>{log.map((t,i)=><div key={i}>{t}</div>)}</div>}
+      </div>
+    </Modal>
+  </>);
+}
+
 // ── Dados compartilhados do módulo (linha 24) ──────────────────────
 function useInstagramData(toast){
   const [ig,setIg]=React.useState({contas:[],posts:[]});
@@ -10030,7 +10136,7 @@ function IgAvatar({conta,size=28}){
 const IG_STORY_FUNDOS=[["desfocado","🌫 Desfocado"],["branco","⬜ Branco"],["preto","⬛ Preto"],["marca","🎨 Cor da conta"]];
 const igRazao=(m)=>m&&m.w&&m.h?m.w/m.h:null;
 const igEhStory916=(m)=>{const r=igRazao(m);return r!=null&&Math.abs(r-9/16)<0.03;};
-function igCarregarImg(src){return new Promise((ok,erro)=>{const i=new Image();i.onload=()=>ok(i);i.onerror=()=>erro(new Error("não consegui abrir a imagem"));i.src=src;});}
+function igCarregarImg(src){return new Promise((ok,erro)=>{const i=new Image();if(/^https?:/i.test(src))i.crossOrigin="anonymous";i.onload=()=>ok(i);i.onerror=()=>erro(new Error("não consegui abrir a imagem"));i.src=src;});}
 // Formato alvo de cada imagem (null = não precisa mexer)
 function igAlvoImagem(f,m,idx,imgs){
   if(m.tipo==="video"||f.tipo==="reels")return null;
@@ -10063,10 +10169,13 @@ async function igVersaoFormato(m,fundo,cor,alvo){
   const thumb=await igThumbDeDataUrl(dataUrl);
   const id=igNovoMidiaId();const suf=alvo.fmt==="story"?"story":alvo.fmt.replace(/[^0-9a-z]+/gi,"x");
   const nome=(m.nome||"imagem").replace(/\.[^.]+$/,"").replace(/-(story|[0-9x]+)$/,"")+"-"+suf+".jpg";
+  igMidiaCache.set(id,dataUrl);
+  const extra={tipo:"img",thumb,nome,w:W,h:H,storyFundo:fundo,ajusteFmt:alvo.fmt,original:m.original||m};
+  const st=await igGuardarNoStorage(await igDataUrlParaBlob(dataUrl),"imagens",id,"jpg","image/jpeg");
+  if(st.url)return{id,...extra,url:st.url,storage:st.storage};
   const{error}=await sb.from("app_data").upsert({id,payload:{tipo:"ig-midia",mime:"image/jpeg",nome,data:dataUrl,em:Date.now()}});
   if(error)throw error;
-  igMidiaCache.set(id,dataUrl);
-  return{id,tipo:"img",thumb,nome,w:W,h:H,storyFundo:fundo,ajusteFmt:alvo.fmt,original:m.original||m};
+  return{id,...extra};
 }
 const igRotuloFmt=(fmt)=>fmt==="story"?"Story 9:16":fmt==="4:5"?"vertical 4:5":fmt==="1.91:1"?"horizontal 1,91:1":String(fmt||"").startsWith("car:")?"mesmo formato da 1ª imagem do carrossel":fmt;
 function IgFormatoAjuste({f,setF,conta,publicado,toast}){
@@ -10809,29 +10918,24 @@ async function igOtimizarLogo(file,forcar){
     return new File([b],base+"."+ext,{type:b.type});
   }finally{URL.revokeObjectURL(url);}
 }
-// guarda o arquivo como veio (PNG com fundo transparente, SVG etc.); só reduz se passar de 3 MB
+// Guarda o arquivo EXATAMENTE como veio (PNG transparente, SVG, JPG em alta) no Storage.
+// Só reduz se o Storage não estiver disponível e o arquivo tiver que ir para o banco.
 async function igEnviarLogo(file){
   const original=file.size;
-  file=await igOtimizarLogo(file);
-  if(file.size<original)file._otimizado=original;
-  if(file.size>8*1024*1024)throw new Error(`"${file.name}" tem ${(file.size/1048576).toFixed(1)} MB. O limite por logo é 8 MB.`);
-  const dataUrl=await igLerDataUrl(file);
+  if(file.size>50*1024*1024)throw new Error(`"${file.name}" tem ${(file.size/1048576).toFixed(1)} MB. O limite por logo é 50 MB.`);
   const ehSvg=/svg/i.test(file.type)||/\.svg$/i.test(file.name||"");
-  let thumb=await igThumbLogo(dataUrl);
-  if(!thumb&&ehSvg&&dataUrl.length<200000)thumb=dataUrl;
   const id=igNovoMidiaId();
   const nome=file.name||"logo";
+  const fazerThumb=async(f)=>{const du=await igLerDataUrl(f);let t=await igThumbLogo(du,320);if(!t&&ehSvg&&du.length<200000)t=du;return{du,t};};
+  // 1º: Storage, com o arquivo original
+  const st=await igGuardarNoStorage(file,"logos",id,(file.name||"").split(".").pop()||"png",file.type||"application/octet-stream");
+  if(st.url){const{t}=await fazerThumb(file);return{id,nome,mime:file.type||"",thumb:t,tam:file.size,em:Date.now(),otimizadoDe:null,url:st.url,storage:st.storage};}
+  // 2º: plano B no banco — aqui sim precisa reduzir arquivos grandes
+  file=await igOtimizarLogo(file);
+  if(file.size<original)file._otimizado=original;
+  if(file.size>8*1024*1024)throw new Error(`"${file.name}" tem ${(file.size/1048576).toFixed(1)} MB e o armazenamento de arquivos não está disponível (${st.erro}). Sem ele o limite é 8 MB.`);
+  const{du:dataUrl,t:thumb}=await fazerThumb(file);
   const base={id,nome,mime:file.type||"",thumb,tam:file.size,em:Date.now(),otimizadoDe:file._otimizado||null};
-  // 1º: armazenamento de arquivos (bucket "instagram"), que aceita arquivos grandes
-  try{
-    if(sb.storage){
-      const ext=((file.name||"").split(".").pop()||"png").toLowerCase().replace(/[^a-z0-9]/g,"")||"png";
-      const path="logos/"+id+"."+ext;
-      const up=await sb.storage.from("instagram").upload(path,file,{contentType:file.type||"application/octet-stream",upsert:true});
-      if(!up.error){const url=sb.storage.from("instagram").getPublicUrl(path)?.data?.publicUrl;if(url)return{...base,url,storage:path};}
-    }
-  }catch(e){}
-  // 2º: guarda no banco (arquivos grandes passam do limite de envio: reduz um pouco mais antes)
   let dados=dataUrl;
   if(dados.length>2.5*1024*1024&&!ehSvg){
     const menor=await igOtimizarLogo(file,1);
@@ -10854,6 +10958,13 @@ async function igBaixarLogo(l,toast){
   }catch(e){toast&&toast("⚠️ Não foi possível baixar: "+(e.message||e),"err");return false;}
 }
 const IG_XADREZ="repeating-conic-gradient(#e5e7eb 0% 25%, #fff 0% 50%) 50% / 14px 14px";
+// Mostra a logo no arquivo original (miniatura só enquanto carrega). Assim, arrastar ou
+// "salvar imagem como" pega a logo em alta, e não a miniatura reduzida.
+function IgLogoImg({l}){
+  const [src,setSrc]=React.useState(l.url||l.thumb||"");
+  React.useEffect(()=>{let ok=true;if(l.url){setSrc(l.url);return;}setSrc(l.thumb||"");igCarregarMidia({id:l.id}).then(s=>{if(ok&&s)setSrc(s);});return()=>{ok=false;};},[l.id,l.url]);
+  return src?<img src={src} alt={l.nome} loading="lazy" style={{maxWidth:"100%",maxHeight:"100%",objectFit:"contain"}}/>:<span style={{fontSize:22}}>🖼</span>;
+}
 function IgLogos({logos,editavel,onMudar,toast}){
   const [enviando,setEnviando]=React.useState(0);
   const [fundo,setFundo]=React.useState("xadrez");
@@ -10878,7 +10989,7 @@ function IgLogos({logos,editavel,onMudar,toast}){
     <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
       {(logos||[]).map(l=>(<div key={l.id} style={{width:118,border:"1px solid var(--border2)",borderRadius:10,overflow:"hidden",background:"var(--bg2)"}}>
         <div style={{height:78,background:bgFundo,display:"flex",alignItems:"center",justifyContent:"center",padding:6}}>
-          {l.thumb?<img src={l.thumb} alt={l.nome} style={{maxWidth:"100%",maxHeight:"100%",objectFit:"contain"}}/>:<span style={{fontSize:22}}>🖼</span>}
+          <IgLogoImg l={l}/>
         </div>
         <div style={{padding:"5px 6px"}}>
           {editavel?<input value={l.nome||""} onChange={e=>onMudar(logos.map(x=>x.id===l.id?{...x,nome:e.target.value}:x))} title="Nome do arquivo ao baixar" style={{width:"100%",border:"none",borderBottom:"1px dashed var(--border2)",fontSize:10.5,fontWeight:700,background:"transparent",color:"var(--text)",fontFamily:"inherit",padding:"1px 0"}}/>
@@ -12320,6 +12431,7 @@ function InstagramPage({toast,data,myCollab,isAdmin,userName}){
         <div style={{width:42,height:42,borderRadius:12,background:"linear-gradient(45deg,#f9ce34,#ee2a7b,#6228d7)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:22,color:"#fff"}}>📸</div>
         <div><div className="ig-titulo" style={{fontSize:24,fontWeight:900,color:"var(--text)",lineHeight:1.1}}>Instagram</div><div style={{fontSize:12,color:"var(--text3)"}}>Planejamento e postagem · {contasAtivas.length} conta(s)</div></div>
         <div style={{marginLeft:"auto",display:"flex",gap:8,flexWrap:"wrap"}}>
+          {isAdmin&&<IgMigrarMidias ig={ig} atualizar={atualizar} toast={toast}/>}
           <Btn onClick={()=>setContasOpen(true)} v="ghost" sz="sm">👤 Contas</Btn>
           <Btn onClick={()=>{if(!contasAtivas.length){toast("Cadastre uma conta primeiro.","warn");setContasOpen(true);return;}novoPost();}} sz="sm" col="#e1306c">＋ Novo post</Btn>
         </div>

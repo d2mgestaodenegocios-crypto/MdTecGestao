@@ -10400,29 +10400,34 @@ const impComRodape=(t,r)=>[String(t||"").trim(),String(r||"").trim()].filter(Boo
 // Cria o post do grupo (id fixo, para a mesma gravação poder ser refeita sem duplicar) ou acrescenta ao carrossel
 function impAplicar(posts,conta,g,leg,quem){
   if(posts.some(p=>p.id===g.postId||(p.od&&(p.od.itens||[]).includes(g.midias[0].odId))))return posts; // já aplicado
-  const ex=g.ehSub?posts.find(p=>p.od?.grupo===g.chave&&p.status==="aprovacao"&&(p.midias||[]).length<IMP_MAX_CARROSSEL):null;
+  const ex=g.ehSub?posts.find(p=>p.od?.grupo===g.chave&&["producao","aprovacao"].includes(p.status)&&(p.midias||[]).length<IMP_MAX_CARROSSEL):null;
   if(ex){const cabe=g.midias.slice(0,IMP_MAX_CARROSSEL-ex.midias.length);
     return posts.map(p=>p.id===ex.id?{...p,midias:[...p.midias,...cabe],od:{...p.od,itens:[...(p.od.itens||[]),...cabe.map(m=>m.odId)]}}:p);}
   const m0=g.midias[0];const story=m0.w&&m0.h&&Math.abs(m0.w/m0.h-9/16)<0.03;
   const tipo=leg?.tipo||(g.ehSub?"carrossel":m0.tipo==="video"?"reels":story?"story":"feed");
   const legenda=impComRodape(leg?.legenda||"",conta.rodape||"");const hashtags=leg?.hashtags||conta.hashtagsPadrao||"";
   const data=leg?.data||"",hora=leg?.hora||"09:00";const agora=new Date().toISOString();
-  return[...posts,igComQuando({id:g.postId,contaId:conta.id,tipo,status:"aprovacao",data,hora,legenda,hashtags,primeiroComentario:"",responsavelId:conta.respPadrao||"",
+  // regra do fluxo: só vai para aprovação com data; sem data fica em Produção (sobe sozinho quando a data chegar)
+  return[...posts,igComQuando({id:g.postId,contaId:conta.id,tipo,status:data?"aprovacao":"producao",data,hora,legenda,hashtags,primeiroComentario:"",responsavelId:conta.respPadrao||"",
     midias:g.midias,ajustes:[],notas:"Importado da pasta ("+g.nomeGrupo+").",criadoPor:quem||"📁 Importação",criadoEm:agora,editadoPor:quem||"",editadoEm:agora,
     origem:"pasta",importAvisado:false,od:{grupo:g.chave,nomeGrupo:g.nomeGrupo,itens:g.midias.map(m=>m.odId),legendaAuto:legenda,hashtagsAuto:hashtags,semLegenda:!leg?.legenda}})];
 }
-// Legenda que chegou depois: só preenche post importado ainda em aprovação cuja legenda ninguém editou
+// Legenda/data que chegaram depois na planilha. Só mexe em post importado ainda em Produção/Aprovação:
+// a legenda só se ninguém editou o texto; a data só se o post ainda está sem data — e aí ele sobe para Aprovação.
 function impLegendasTardias(posts,conta,mapa){
   let n=0;
   const novos=posts.map(p=>{
-    if(!["pasta","onedrive"].includes(p.origem)||p.contaId!==conta.id||p.status!=="aprovacao"||!p.od||p.legenda!==p.od.legendaAuto)return p;
+    if(!["pasta","onedrive"].includes(p.origem)||p.contaId!==conta.id||!["producao","aprovacao"].includes(p.status)||!p.od)return p;
     const nomes=[p.od.nomeGrupo,...(p.od.itens||[]).map(k=>String(k).split("|").slice(-2,-1)[0]||"").map(c=>c.split("/").pop())].filter(Boolean);
     const leg=nomes.map(nm=>mapa.get(impChave(nm))).find(Boolean);
-    if(!leg||!leg.legenda)return p;
-    const legenda=impComRodape(leg.legenda,conta.rodape||"");if(legenda===p.legenda)return p;
-    n++;const hOk=p.hashtags===p.od.hashtagsAuto&&leg.hashtags;const dOk=!p.data&&leg.data;
-    return igComQuando({...p,legenda,...(hOk?{hashtags:leg.hashtags}:{}),...(dOk?{data:leg.data,hora:leg.hora||p.hora||"09:00"}:{}),
-      od:{...p.od,legendaAuto:legenda,hashtagsAuto:hOk?leg.hashtags:p.od.hashtagsAuto,semLegenda:false}});
+    if(!leg)return p;
+    const novaLeg=leg.legenda&&p.legenda===p.od.legendaAuto?impComRodape(leg.legenda,conta.rodape||""):null;
+    const legOk=novaLeg!=null&&novaLeg!==p.legenda;const dOk=!p.data&&!!leg.data;
+    if(!legOk&&!dOk)return p;
+    n++;const hOk=legOk&&p.hashtags===p.od.hashtagsAuto&&leg.hashtags;
+    return igComQuando({...p,...(legOk?{legenda:novaLeg}:{}),...(hOk?{hashtags:leg.hashtags}:{}),
+      ...(dOk?{data:leg.data,hora:leg.hora||p.hora||"09:00",...(p.status==="producao"?{status:"aprovacao"}:{})}:{}),
+      od:{...p.od,...(legOk?{legendaAuto:novaLeg,semLegenda:false}:{}),hashtagsAuto:hOk?leg.hashtags:p.od.hashtagsAuto}});
   });
   return{posts:novos,atualizados:n};
 }
@@ -10509,12 +10514,30 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
   const inputRef=React.useRef(null);const alvoInput=React.useRef(null);
   React.useEffect(()=>{if(!open)return;(async()=>{const o={};for(const c of contas){const h=await igIdb.get("pasta:"+c.id);if(h&&h.name)o[c.id]=h.name;}setPastas(o);})();},[open]); // eslint-disable-line
   const add=(t)=>setLog(l=>[t,...l].slice(0,40));
+  const [ignoradas,setIgnoradas]=React.useState({}); // contaId → quantas imagens foram marcadas para não importar
+  const carregarIgnoradas=async()=>{try{const{data:row}=await sb.from("app_data").select("payload").eq("id",IMP_ROW_ID).maybeSingle();const o={};
+    Object.entries((row?.payload?.itens)||{}).forEach(([k,v])=>{if(v&&v.estado==="ignorada"){const cid=k.split("|")[0];o[cid]=(o[cid]||0)+1;}});setIgnoradas(o);}catch(e){}};
+  React.useEffect(()=>{if(open)carregarIgnoradas();},[open]); // eslint-disable-line
+  // tira do registro as imagens marcadas para não importar desta conta e importa de novo
+  const recuperar=async(conta)=>{
+    if(!window.confirm("Trazer as "+(ignoradas[conta.id]||0)+" imagem(ns) de "+conta.nome+" que ficaram de fora na primeira importação?"))return;
+    await gravarMesclado(IMP_ROW_ID,(rem)=>{const itens={...((rem&&rem.itens)||{})};Object.keys(itens).forEach(k=>{if(k.startsWith(conta.id+"|")&&itens[k]?.estado==="ignorada")delete itens[k];});return{...(rem||{}),itens};});
+    setIgnoradas(o=>({...o,[conta.id]:0}));
+    // importa direto (sem repetir a pergunta da primeira importação)
+    if(!temApi){alvoInput.current={conta,direto:true};inputRef.current&&inputRef.current.click();return;}
+    let lista=null;
+    if(pastas[conta.id]){setBusy(conta.id);lista=await lerLembrada(conta);setBusy("");setProg("");}
+    else{let h;try{h=await window.showDirectoryPicker({id:"mdtec-"+String(conta.id).slice(0,24),mode:"read"});}catch(e){return;}
+      await igIdb.set("pasta:"+conta.id,h);setPastas(p=>({...p,[conta.id]:h.name}));lista=await impListarHandle(h);}
+    if(lista)await executar(conta,lista,"novas");
+  };
   const executar=async(conta,lista,modo)=>{
     setBusy(conta.id);setProg("Lendo a pasta…");
     try{
       const r=await impImportarConta(conta,lista,{modo,atualizar,quem:userName?"📁 "+userName:"📁 Importação",aoAvancar:(i,n,nome)=>setProg("Enviando "+i+" de "+n+": "+nome)});
-      if(modo==="base")add("✓ "+conta.nome+": "+r.ignorados+" imagem(ns) que já estavam na pasta foram ignoradas. As próximas entram na importação.");
-      else add((r.importados?"✅ ":"• ")+conta.nome+": "+r.importados+" importada(s)"+(r.atualizados?", "+r.atualizados+" legenda(s) completada(s)":"")+".");
+      if(modo==="base")add("✓ "+conta.nome+": "+r.ignorados+" imagem(ns) que já estavam na pasta NÃO foram importadas (para trazê-las, use ↺ ao lado da conta).");
+      else add((r.importados?"✅ ":"• ")+conta.nome+": "+r.importados+" importada(s)"+(r.atualizados?", "+r.atualizados+" post(s) completado(s) pela planilha":"")+(r.importados?" — com data vão para Aprovação; sem data ficam em Produção.":"."));
+      carregarIgnoradas();
       r.avisos.forEach(a=>add("⚠️ "+conta.nome+": "+a));
       if(r.importados)toast("📁 "+r.importados+" post(s) de "+conta.nome+" em Aguardando aprovação.","ok",6000);
     }catch(e){add("❌ "+conta.nome+": "+((e&&e.message)||e));}
@@ -10535,7 +10558,7 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
     setProg("Lendo a pasta…");return impListarHandle(h);
   };
   const escolher=async(conta)=>{
-    if(!temApi){alvoInput.current=conta;inputRef.current&&inputRef.current.click();return;}
+    if(!temApi){alvoInput.current={conta,direto:false};inputRef.current&&inputRef.current.click();return;}
     let h;try{h=await window.showDirectoryPicker({id:"mdtec-"+String(conta.id).slice(0,24),mode:"read"});}catch(e){return;} // cancelou
     await igIdb.set("pasta:"+conta.id,h);setPastas(p=>({...p,[conta.id]:h.name}));
     setBusy(conta.id);setProg("Lendo a pasta…");const lista=await impListarHandle(h);setBusy("");setProg("");
@@ -10550,17 +10573,17 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
   const btn=(cor,fundo)=>({border:"1px solid "+cor,background:fundo,color:cor,borderRadius:8,padding:"3px 10px",fontSize:11.5,fontWeight:800,cursor:busy?"default":"pointer",fontFamily:"inherit"});
   return(<>
     <Btn onClick={()=>setOpen(true)} v="ghost" sz="sm">📁 Importar da pasta</Btn>
-    <input ref={inputRef} type="file" webkitdirectory="" directory="" multiple style={{display:"none"}} onChange={async e=>{const c=alvoInput.current;const lista=impListarInput(e.target.files||[]);e.target.value="";if(c&&lista.length)await importar(c,lista);}}/>
+    <input ref={inputRef} type="file" webkitdirectory="" directory="" multiple style={{display:"none"}} onChange={async e=>{const a=alvoInput.current;const lista=impListarInput(e.target.files||[]);e.target.value="";if(a&&lista.length){if(a.direto)await executar(a.conta,lista,"novas");else await importar(a.conta,lista);}}}/>
     <Modal open={open} onClose={()=>!busy&&!primeira&&setOpen(false)} title="📁 Importar da pasta" width={620} fecharFora={!busy&&!primeira}>
       <div style={{fontSize:12.5,color:"var(--text2)",lineHeight:1.55,display:"flex",flexDirection:"column",gap:12}}>
         <div>Escolha a pasta de cada cliente (a do OneDrive sincronizada no computador). As imagens e vídeos <b>novos</b> viram posts em <b>Aguardando aprovação</b>, com a legenda da planilha (ou do .txt com o mesmo nome) e o rodapé padrão do Kit da Marca. <b>Subpasta = carrossel.</b> Nada é alterado na pasta.</div>
         {!temApi&&<div style={{color:"#92400e",background:"#fef3c7",borderRadius:9,padding:"6px 10px"}}>Este navegador não lembra a pasta: você escolhe a pasta a cada importação. No <b>Chrome</b> ou no <b>Edge</b> do computador ela fica lembrada.</div>}
         {primeira?<div style={{border:"1.5px solid #7dd3fc",background:"#f0f9ff",borderRadius:12,padding:"12px 14px"}}>
           <div style={{fontWeight:900,color:"#0369a1",marginBottom:6}}>Primeira importação de {primeira.conta.nome}</div>
-          <div>A pasta já tem <b>{primeira.n}</b> imagem(ns)/vídeo(s). O que fazer com elas?</div>
+          <div>A pasta já tem <b>{primeira.n}</b> imagem(ns)/vídeo(s). Se elas são posts novos para fazer, escolha <b>Importar</b>. Se são imagens antigas (já postadas), escolha não importar — dá para trazer depois pelo ↺.</div>
           <div style={{display:"flex",gap:8,marginTop:10,flexWrap:"wrap"}}>
-            <Btn onClick={async()=>{const p=primeira;setPrimeira(null);await executar(p.conta,p.lista,"novas");}} sz="sm" col="#0284c7">Importar todas agora ({primeira.n} post{primeira.n>1?"s":""})</Btn>
-            <Btn onClick={async()=>{const p=primeira;setPrimeira(null);await executar(p.conta,p.lista,"base");}} v="ghost" sz="sm">Ignorar estas — só as próximas</Btn>
+            <Btn onClick={async()=>{const p=primeira;setPrimeira(null);await executar(p.conta,p.lista,"novas");}} sz="sm" col="#0284c7">✅ Importar estas {primeira.n} agora</Btn>
+            <Btn onClick={async()=>{const p=primeira;setPrimeira(null);await executar(p.conta,p.lista,"base");}} v="ghost" sz="sm">Não importar estas — só as que eu colocar depois</Btn>
             <Btn onClick={()=>setPrimeira(null)} v="ghost" sz="sm">Cancelar</Btn>
           </div>
         </div>:<>
@@ -10570,6 +10593,7 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
               <span style={{color:pastas[c.id]?"var(--text3)":"var(--text4)"}}>{pastas[c.id]?"📁 "+pastas[c.id]:"nenhuma pasta escolhida"}</span>
               <span style={{marginLeft:"auto",display:"flex",gap:6}}>
                 {busy===c.id?<span style={{color:"#4f46e5",fontWeight:700}}>⏳ {prog}</span>:<>
+                  {ignoradas[c.id]>0&&<button disabled={!!busy} onClick={()=>recuperar(c)} title="Imagens que ficaram de fora na primeira importação" style={btn("#9a3412","#ffedd5")}>↺ Trazer {ignoradas[c.id]} que ficaram de fora</button>}
                   {temApi&&pastas[c.id]&&<button disabled={!!busy} onClick={()=>importarNovas(c)} style={btn("#4f46e5","#eef2ff")}>⬇ Importar novas</button>}
                   <button disabled={!!busy} onClick={()=>escolher(c)} style={btn("#0369a1","#e0f2fe")}>{temApi?(pastas[c.id]?"Trocar pasta":"Escolher pasta"):"Escolher pasta e importar"}</button>
                   {temApi&&pastas[c.id]&&<button disabled={!!busy} onClick={()=>esquecer(c)} title="Esquecer a pasta neste computador" style={btn("#94a3b8","var(--bg2)")}>✕</button>}
@@ -10579,7 +10603,7 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
           </div>
           {temApi&&Object.keys(pastas).length>1&&<div><Btn onClick={importarTodas} disabled={!!busy} sz="sm" col="#4f46e5">⬇ Importar novas de todas as contas</Btn></div>}
         </>}
-        <div style={{fontSize:11.5,color:"var(--text4)"}}>Planilha: colunas <b>Imagem</b> e <b>Legenda</b> (opcionais: Hashtags, Data, Hora, Tipo). Com a <b>Data</b> preenchida, o post já chega com o dia e dá baixa no checklist do Kanban. <a href="/modelos/modelo-legendas-onedrive.xlsx" download style={{color:"#15803d",fontWeight:800}}>⬇ Modelo de planilha</a></div>
+        <div style={{fontSize:11.5,color:"var(--text4)"}}>Planilha: colunas <b>Imagem</b> e <b>Legenda</b> (opcionais: Hashtags, Data, Hora, Tipo). <b>Com Data</b>, o post vai para <b>Aprovação</b> e dá baixa no checklist do Kanban; <b>sem Data</b>, fica em <b>Produção</b> até a data ser definida. <a href="/modelos/modelo-legendas-onedrive.xlsx" download style={{color:"#15803d",fontWeight:800}}>⬇ Modelo de planilha</a></div>
         {log.length>0&&<div style={{maxHeight:180,overflowY:"auto",background:"var(--bg3)",borderRadius:9,padding:"8px 10px",fontSize:12}}>{log.map((t,i)=><div key={i}>{t}</div>)}</div>}
       </div>
     </Modal>
@@ -11202,6 +11226,7 @@ function IgPostEditor({open,post,novo,contas,collaborators,companies,posts,userN
   const enviarAprovacao=()=>{
     if(!f.contaId){toast("⚠️ Escolha a conta.","warn");return;}
     if(!(f.midias||[]).length){toast("⚠️ Adicione a imagem ou o vídeo antes de enviar para aprovação.","warn");return;}
+    if(!f.data){toast("📅 Defina a data do post antes de enviar para aprovação.","warn",6000);setAba("conteudo");return;}
     if(!exigirSemAlertas())return;
     salvar({status:"aprovacao"},false);setF(p=>({...p,status:"aprovacao"}));toast("📤 Enviado para aprovação.","ok");setAba("aprovacao");
   };
@@ -12858,6 +12883,7 @@ function InstagramPage({toast,data,myCollab,isAdmin,userName}){
     }
     if(status==="aprovacao"){
       if(!p.contaId){toast("⚠️ Escolha a conta do post.","warn");setEditor(p);return;}
+      if(!p.data){toast("📅 Defina a data do post antes de enviar para aprovação.","warn",6000);setEditor(p);return;}
       if(!(p.midias||[]).length){toast("⚠️ Adicione a imagem ou o vídeo antes de enviar para aprovação.","warn");setEditor(p);return;}
       if(temAlerta(p)){toast("🛡 Este post tem alerta de conta errada — revise no editor.","err",7000);setEditor(p);return;}
       if(atual==="agendado"){grava({status:"aprovacao"});return;}
@@ -12926,6 +12952,7 @@ function InstagramPage({toast,data,myCollab,isAdmin,userName}){
             {temAlerta(p)&&<span title={(alertasMap[p.id]||p.alertas||[]).join(" · ")} style={{fontSize:10,fontWeight:800,color:"#b91c1c",background:"#fee2e2",border:"1px solid #fca5a5",borderRadius:20,padding:"1px 7px"}}>🛡 conta errada?</span>}
             {p.status==="agendado"&&!c?.conexao&&<span style={{fontSize:10,fontWeight:800,color:"#9a3412",background:"#fff7ed",borderRadius:20,padding:"1px 7px"}}>🔌 conta desconectada</span>}
             {(p.origem==="onedrive"||p.origem==="pasta")&&p.status!=="publicado"&&<span title={(p.origem==="pasta"?"Importado da pasta":"Importado do OneDrive")+(p.od?.nomeGrupo?": "+p.od.nomeGrupo:"")} style={{fontSize:10,fontWeight:800,color:"#0369a1",background:"#e0f2fe",borderRadius:20,padding:"1px 7px"}}>{p.origem==="pasta"?"📁 Da pasta":"☁️ OneDrive"}</span>}
+            {p.od&&!p.data&&p.status==="producao"&&<span title="Sem data: fica em Produção. Ao definir a data (no post ou na planilha), vai para Aprovação." style={{fontSize:10,fontWeight:800,color:"#9a3412",background:"#ffedd5",borderRadius:20,padding:"1px 7px"}}>📅 falta data</span>}
             {p.od?.semLegenda&&p.legenda===p.od.legendaAuto&&p.status!=="publicado"&&<span title="A planilha/arquivo .txt não tinha legenda para esta imagem" style={{fontSize:10,fontWeight:800,color:"#92400e",background:"#fef3c7",borderRadius:20,padding:"1px 7px"}}>✍️ falta legenda</span>}
             {p.status==="agendado"&&c?.conexao&&(p.midias||[]).length>0&&<button onClick={e=>{e.stopPropagation();setPostar(p);}} style={{marginLeft:"auto",border:"none",background:"#4f46e5",color:"#fff",borderRadius:7,padding:"3px 9px",fontSize:10.5,fontWeight:800,cursor:"pointer",fontFamily:"inherit"}}>🚀 Publicar</button>}
             {(()=>{const fam=igFamiliaRepub(p,ig.posts);if(!fam.reps.length)return null;return<span title={p.republicadoDe?"Esta é uma republicação":"Republicado "+fam.reps.length+"×: "+fam.reps.map(x=>x.publicadoEm?new Date(x.publicadoEm).toLocaleDateString("pt-BR"):x.data?igFmtDataCurta(x.data):"sem data").join(", ")} style={{fontSize:10.5,fontWeight:800,color:"#6d28d9",background:"#f5f3ff",borderRadius:6,padding:"1px 6px"}}>🔁{p.republicadoDe?" republicação":" "+fam.reps.length+"×"}</span>;})()}

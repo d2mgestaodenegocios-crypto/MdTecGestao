@@ -2,7 +2,7 @@
 //  MdTec Gestão — Robô do OneDrive (Supabase Edge Function "onedrive")
 //
 //  Entra nas pastas do OneDrive cadastradas no Kit da Marca de cada conta do Marketing, pega as
-//  imagens NOVAS e cria os posts em "Aguardando aprovação", com a legenda da planilha Excel
+//  imagens NOVAS e cria os posts (com data → "Aguardando aprovação"; sem data → "Produção"), com a legenda da planilha Excel
 //  (ou do .txt com o mesmo nome da imagem) e o rodapé padrão da conta. Só LÊ o OneDrive.
 //
 //  Rotas (https://<projeto>.supabase.co/functions/v1/onedrive):
@@ -206,10 +206,11 @@ const ehStory = (w?: number, h?: number) => !!(w && h && Math.abs(w / h - 9 / 16
 const novoIdMidia = () => 1000000000 + Math.floor(Math.random() * 1000000000);
 const novoIdPost = () => "od_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 
-/** Cria o post (ou acrescenta ao carrossel do mesmo grupo ainda em aprovação). Devolve a lista nova de posts. */
+/** Cria o post (ou acrescenta ao carrossel do mesmo grupo ainda em produção/aprovação). Devolve a lista nova de posts.
+ *  Regra do fluxo: só vai para Aprovação com data; sem data fica em Produção (sobe quando a data chegar). */
 export function aplicarImportacao(posts: Payload[], conta: Payload, grupo: { chave: string; ehSubpasta: boolean; nomeGrupo: string },
   midias: Payload[], leg: Legenda | undefined, agora = new Date()): { posts: Payload[]; postId: string } {
-  const existente = grupo.ehSubpasta ? posts.find((p) => p.od?.grupo === grupo.chave && p.status === "aprovacao" && (p.midias || []).length < MAX_CARROSSEL) : null;
+  const existente = grupo.ehSubpasta ? posts.find((p) => p.od?.grupo === grupo.chave && ["producao", "aprovacao"].includes(p.status) && (p.midias || []).length < MAX_CARROSSEL) : null;
   if (existente) {
     const cabe = midias.slice(0, MAX_CARROSSEL - existente.midias.length);
     return { postId: existente.id, posts: posts.map((p) => p.id === existente.id
@@ -221,7 +222,7 @@ export function aplicarImportacao(posts: Payload[], conta: Payload, grupo: { cha
   const data = leg?.data || "", hora = leg?.hora || "09:00";
   const iso = agora.toISOString();
   const post = {
-    id: novoIdPost(), contaId: conta.id, tipo, status: "aprovacao", data, hora, quando: quandoDe(data, hora),
+    id: novoIdPost(), contaId: conta.id, tipo, status: data ? "aprovacao" : "producao", data, hora, quando: quandoDe(data, hora),
     legenda, hashtags, primeiroComentario: "", responsavelId: conta.respPadrao || "", midias, ajustes: [],
     notas: `Importado do OneDrive (${grupo.nomeGrupo}).`, criadoPor: ROBO, criadoEm: iso, editadoPor: ROBO, editadoEm: iso,
     origem: "onedrive", importAvisado: false,
@@ -230,25 +231,26 @@ export function aplicarImportacao(posts: Payload[], conta: Payload, grupo: { cha
   return { postId: post.id, posts: [...posts, post] };
 }
 
-/** Planilha/.txt mudou depois: atualiza só posts do robô ainda em aprovação cuja legenda ninguém editou. */
+/** Planilha/.txt mudou depois: mexe só em posts do robô ainda em Produção/Aprovação. A legenda só se ninguém editou
+ *  o texto; a data só se o post ainda está sem data — e aí ele sobe de Produção para Aprovação. */
 export function atualizarLegendasTardias(posts: Payload[], conta: Payload, mapa: Map<string, Legenda>, nomesPorItem: Map<string, string>) {
   let n = 0;
   const novos = posts.map((p) => {
-    if (p.origem !== "onedrive" || p.contaId !== conta.id || p.status !== "aprovacao" || !p.od) return p;
-    if (p.legenda !== p.od.legendaAuto) return p; // a equipe já mexeu no texto: não sobrescreve
+    if (p.origem !== "onedrive" || p.contaId !== conta.id || !["producao", "aprovacao"].includes(p.status) || !p.od) return p;
     const nomes = [p.od.nomeGrupo, ...(p.od.itens || []).map((id: string) => nomesPorItem.get(id))].filter(Boolean) as string[];
     const leg = nomes.map((nm) => mapa.get(chaveNome(nm))).find(Boolean);
-    if (!leg || !leg.legenda) return p;
-    const legenda = comRodape(leg.legenda, conta.rodape || "");
-    if (legenda === p.legenda) return p;
+    if (!leg) return p;
+    const novaLeg = leg.legenda && p.legenda === p.od.legendaAuto ? comRodape(leg.legenda, conta.rodape || "") : null;
+    const legOk = novaLeg != null && novaLeg !== p.legenda, dataOk = !p.data && !!leg.data;
+    if (!legOk && !dataOk) return p;
     n++;
-    const hashtagsOk = p.hashtags === p.od.hashtagsAuto && leg.hashtags;
-    const dataOk = !p.data && leg.data;
+    const hashtagsOk = legOk && p.hashtags === p.od.hashtagsAuto && !!leg.hashtags;
+    const hora = leg.hora || p.hora || "09:00";
     return {
-      ...p, legenda, ...(hashtagsOk ? { hashtags: leg.hashtags } : {}),
-      ...(dataOk ? { data: leg.data, hora: leg.hora || p.hora || "09:00", quando: quandoDe(leg.data, leg.hora || p.hora) } : {}),
+      ...p, ...(legOk ? { legenda: novaLeg } : {}), ...(hashtagsOk ? { hashtags: leg.hashtags } : {}),
+      ...(dataOk ? { data: leg.data, hora, quando: quandoDe(leg.data, hora), ...(p.status === "producao" ? { status: "aprovacao" } : {}) } : {}),
       editadoPor: ROBO, editadoEm: new Date().toISOString(),
-      od: { ...p.od, legendaAuto: legenda, hashtagsAuto: hashtagsOk ? leg.hashtags : p.od.hashtagsAuto, semLegenda: false },
+      od: { ...p.od, ...(legOk ? { legendaAuto: novaLeg, semLegenda: false } : {}), hashtagsAuto: hashtagsOk ? leg.hashtags : p.od.hashtagsAuto },
     };
   });
   return { posts: novos, atualizados: n };

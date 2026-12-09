@@ -7,12 +7,16 @@ Não precisa de nenhuma configuração no Supabase nem na Microsoft.
 1. Clique em **Escolher pasta** ao lado do cliente e selecione a pasta dele (ex.: `OneDrive\Clientes\Padaria`).
    No Chrome/Edge, quando perguntar, marque **“Permitir em todas as visitas”**.
 2. Se a pasta já tiver imagens, o sistema pergunta:
-   - **Importar todas agora** → cada imagem vira um post em aprovação; ou
-   - **Ignorar estas — só as próximas** → só entram as imagens colocadas daqui em diante.
+   - **✅ Importar estas agora** → são posts novos para fazer: cada imagem vira um post; ou
+   - **Não importar estas — só as que eu colocar depois** → são imagens antigas (já postadas).
+   - Escolheu “não importar” por engano? Clique em **↺ Trazer N que ficaram de fora** ao lado do cliente.
 
 ## No dia a dia
 - Coloque as imagens na pasta do cliente e clique em **⬇ Importar novas** (ou **Importar novas de todas as contas**).
-- Cada imagem/vídeo **novo** vira um post em **Aguardando aprovação** e o responsável da conta recebe aviso no sino.
+- Cada imagem/vídeo **novo** vira um post e o responsável da conta recebe aviso no sino:
+  - **com Data** (na planilha) → vai para **Aguardando aprovação**;
+  - **sem Data** → fica em **Produção** com o selo **📅 falta data**. Quando a data for definida (no post ou na
+    planilha + Importar novas), ele sobe para Aprovação. Nenhum post vai para aprovação sem data.
 - **Subpasta = carrossel** (até 10, em ordem de nome). Imagem em pé (9:16) = story. Vídeo (MP4/MOV) = reels.
 - As imagens passam pela mesma conversão do envio manual (JPEG até 1440 px) — prontas para o Instagram.
 - A mesma imagem nunca vira dois posts (mesmo se o post for excluído). Nada é alterado na pasta.

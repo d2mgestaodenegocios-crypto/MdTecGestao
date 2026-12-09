@@ -9991,7 +9991,7 @@ function IgMigrarMidias({ig,atualizar,toast}){
   const [linhas,setLinhas]=React.useState(null); // ids de mídias que ainda estão no banco
   const add=(t)=>setLog(l=>[...l,t]);
   const lista=igMidiasDoModulo(ig);
-  const semLink=[...new Map(lista.filter(x=>!x.m.url).map(x=>[Number(x.m.id),x])).values()];
+  const semLink=[...new Map(lista.filter(x=>!x.m.url&&!x.m.arquivadoEm).map(x=>[Number(x.m.id),x])).values()];
   const comLink=new Set(lista.filter(x=>x.m.url&&x.m.storage).map(x=>Number(x.m.id)));
   const conferirBanco=async()=>{
     const{data,error}=await sb.from("app_data").select("id,tipo:payload->>tipo").gte("id",1000000000);
@@ -10062,6 +10062,130 @@ function IgMigrarMidias({ig,atualizar,toast}){
           <Btn onClick={limpar} disabled={rodando||!limpaveis} v="ghost" sz="sm">Etapa 2 — Apagar do banco ({limpaveis})</Btn>
         </div>
         {log.length>0&&<div style={{maxHeight:200,overflowY:"auto",background:"var(--bg3)",borderRadius:9,padding:"8px 10px",fontSize:12}}>{log.map((t,i)=><div key={i}>{t}</div>)}</div>}
+      </div>
+    </Modal>
+  </>);
+}
+
+// ── Arquivo do mês: baixa um ZIP com as mídias dos posts (pasta por empresa) e, depois, libera espaço ──
+// O ZIP é montado no navegador (JSZip carregado só quando usado). Liberar espaço só vale para posts
+// PUBLICADOS do mês baixado, e nunca apaga arquivo que outro post (ex.: uma republicação) ainda usa.
+// O post continua no histórico com a miniatura; só o arquivo grande sai do Storage/banco.
+let _jszipP=null;
+function igCarregarJSZip(){
+  if(window.JSZip)return Promise.resolve(window.JSZip);
+  if(!_jszipP)_jszipP=new Promise((ok,erro)=>{const sc=document.createElement("script");
+    sc.src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js";
+    sc.integrity="sha384-+mbV2IY1Zk/X1p/nWllGySJSUN8uMs+gUAN10Or95UBH0fpj6GfKgPmgC5EXieXG";sc.crossOrigin="anonymous";
+    sc.onload=()=>ok(window.JSZip);sc.onerror=()=>{_jszipP=null;erro(new Error("não consegui carregar o gerador de ZIP (verifique a internet)"));};
+    document.head.appendChild(sc);});
+  return _jszipP;
+}
+const igNomeArq=(t,max=60)=>String(t||"").normalize("NFD").replace(/[̀-ͯ]/g,"").replace(/[^A-Za-z0-9 ._-]+/g," ").replace(/\s+/g," ").trim().slice(0,max).trim()||"sem nome";
+const igMesDoPost=(p)=>(p.data||(p.publicadoEm||"").slice(0,10)||"").slice(0,7);
+// mídias de um post (inclui o original de versões ajustadas e a capa)
+function igMidiasDoPost(p){
+  const out=[];const v=(m,orig)=>{if(!m||typeof m!=="object"||m.id==null)return;out.push({m,orig});if(m.original)v(m.original,true);};
+  (p.midias||[]).forEach(m=>v(m,false));if(p.capa&&p.capa.midia)v(p.capa.midia,false);
+  return out;
+}
+function igMarcarArquivadas(d,ids,quem){
+  const hoje=isoLocalHoje();
+  const fix=(m)=>{if(!m||typeof m!=="object")return m;let r=m;if(ids.has(Number(m.id))&&!m.arquivadoEm){r={...m,arquivadoEm:hoje,arquivadoPor:quem||""};delete r.url;delete r.storage;}if(m.original){const o=fix(m.original);if(o!==m.original)r={...r,original:o};}return r;};
+  return{...d,posts:(d.posts||[]).map(p=>{const r={...p};if(Array.isArray(p.midias))r.midias=p.midias.map(fix);if(p.capa&&p.capa.midia)r.capa={...p.capa,midia:fix(p.capa.midia)};return r;})};
+}
+// ids que podem sair: de posts PUBLICADOS do mês e que nenhum outro post (nem logo) usa
+function igLiberaveis(ig,mes){
+  const doMes=(ig.posts||[]).filter(p=>igMesDoPost(p)===mes);
+  const pub=new Set(doMes.filter(p=>p.status==="publicado").map(p=>p.id));
+  const usadosFora=new Set();
+  (ig.posts||[]).forEach(p=>{if(!pub.has(p.id))igMidiasDoPost(p).forEach(x=>usadosFora.add(Number(x.m.id)));});
+  (ig.contas||[]).forEach(c=>(c.logos||[]).forEach(l=>usadosFora.add(Number(l.id))));
+  const ids=new Map();
+  doMes.filter(p=>pub.has(p.id)).forEach(p=>igMidiasDoPost(p).forEach(x=>{if(!x.m.arquivadoEm&&!usadosFora.has(Number(x.m.id)))ids.set(Number(x.m.id),x.m);}));
+  return ids;
+}
+function IgArquivoMensal({ig,atualizar,toast,contaDe,userName}){
+  const mesPassado=(()=>{const d=new Date();d.setDate(1);d.setMonth(d.getMonth()-1);return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0");})();
+  const [open,setOpen]=React.useState(false);
+  const [mes,setMes]=React.useState(mesPassado);
+  const [rodando,setRodando]=React.useState(false);
+  const [prog,setProg]=React.useState("");
+  const [baixado,setBaixado]=React.useState(""); // mês cujo ZIP já foi gerado nesta sessão
+  const postsMes=ig.posts.filter(p=>igMesDoPost(p)===mes&&igMidiasDoPost(p).length);
+  const comArquivo=(x)=>!x.m.arquivadoEm;
+  // ids que podem sair: de posts publicados do mês e que NENHUM outro post (fora desse grupo) usa
+  const liberaveis=React.useMemo(()=>igLiberaveis(ig,mes),[ig,mes]);
+  const nMidias=postsMes.reduce((n,p)=>n+igMidiasDoPost(p).filter(x=>comArquivo(x)&&!x.orig).length,0);
+  const baixarZip=async()=>{
+    if(rodando)return;setRodando(true);
+    try{
+      const JSZip=await igCarregarJSZip();const zip=new JSZip();
+      const raiz="MdTec Marketing "+mes;const falhas=[];let n=0;const total=postsMes.length;
+      for(const [i,p] of postsMes.entries()){
+        setProg("Juntando post "+(i+1)+" de "+total+"…");
+        const conta=contaDe(p.contaId);const pasta=raiz+"/"+igNomeArq(conta?.nome||"Sem conta",50);
+        const base=(p.data||"sem-data")+" "+igNomeArq(p.tipo||"post",12)+" "+igNomeArq((p.legenda||"").split("\n")[0],40);
+        const lista=igMidiasDoPost(p).filter(comArquivo);
+        for(const [k,{m,orig}] of lista.entries()){
+          try{
+            const src=await igCarregarMidia(m);if(!src)throw new Error("arquivo não encontrado");
+            const r=await fetch(src);if(!r.ok)throw new Error("HTTP "+r.status);const blob=await r.blob();
+            const ext=(m.nome||"").includes(".")?m.nome.split(".").pop():(m.tipo==="video"?"mp4":"jpg");
+            zip.file(pasta+"/"+igNomeArq(base,80)+(lista.length>1?" "+String(k+1).padStart(2,"0"):"")+(orig?" original":"")+"."+igNomeArq(ext,5),blob,{binary:true});n++;
+          }catch(e){falhas.push((conta?.nome||"")+" "+(p.data||"")+": "+((e&&e.message)||e));}
+        }
+        const txt=[p.legenda||"",p.hashtags||""].filter(Boolean).join("\n\n");
+        if(txt)zip.file(pasta+"/"+igNomeArq(base,80)+" legenda.txt",txt);
+      }
+      if(falhas.length)zip.file(raiz+"/arquivos com problema.txt",falhas.join("\n"));
+      setProg("Gerando o ZIP…");
+      const out=await zip.generateAsync({type:"blob",compression:"STORE"}); // imagens/vídeos já são comprimidos
+      const a=document.createElement("a");a.href=URL.createObjectURL(out);a.download=igNomeArq(raiz,40)+".zip";document.body.appendChild(a);a.click();a.remove();
+      setTimeout(()=>URL.revokeObjectURL(a.href),60000);
+      setBaixado(falhas.length?"":mes);
+      toast(falhas.length?"⚠️ ZIP baixado, mas "+falhas.length+" arquivo(s) falharam (lista dentro do ZIP). Liberar espaço fica bloqueado.":"📦 ZIP de "+mes+" baixado: "+n+" arquivo(s), "+(out.size/1048576).toFixed(1)+" MB.",falhas.length?"warn":"ok",8000);
+    }catch(e){toast("⚠️ "+((e&&e.message)||e),"err",8000);}
+    setProg("");setRodando(false);
+  };
+  const liberar=async()=>{
+    if(baixado!==mes){toast("Baixe o ZIP deste mês antes (sem erros) para liberar o espaço.","warn");return;}
+    const ids=new Set(liberaveis.keys());if(!ids.size){toast("Nada para liberar neste mês.","ok");return;}
+    if(!window.confirm("Apagar do armazenamento "+ids.size+" arquivo(s) de posts PUBLICADOS em "+mes+"?\n\nConfirme que o ZIP foi salvo (ex.: no seu Drive). Os posts continuam no histórico com a miniatura, mas o arquivo original sai do sistema. Isso não pode ser desfeito."))return;
+    setRodando(true);setProg("Atualizando os posts…");
+    try{
+      const ok=await atualizar(d=>igMarcarArquivadas(d,ids,userName),"⚠️ Não consegui marcar os posts. Nada foi apagado.");
+      if(!ok)throw new Error("posts não atualizados — nada foi apagado");
+      const ms=[...liberaveis.values()];
+      const paths=ms.filter(m=>m.storage).map(m=>m.storage);const linhas=ms.filter(m=>!m.url).map(m=>Number(m.id));
+      setProg("Apagando arquivos…");
+      for(let i=0;i<paths.length;i+=100){const{error}=await sb.storage.from("instagram").remove(paths.slice(i,i+100));if(error)throw error;}
+      for(let i=0;i<linhas.length;i+=20){const{error}=await sb.from("app_data").delete().in("id",linhas.slice(i,i+20));if(error)throw error;}
+      ms.forEach(m=>{igMidiaCache.delete(m.id);igIdb.del(String(m.id));});
+      toast("🧹 Espaço liberado: "+ids.size+" arquivo(s) de "+mes+".","ok",7000);
+    }catch(e){toast("⚠️ "+((e&&e.message)||e),"err",8000);}
+    setProg("");setRodando(false);
+  };
+  const meses=[...new Set(ig.posts.map(igMesDoPost).filter(Boolean))].sort().reverse();
+  const nomeMes=(m)=>{const [y,mm]=m.split("-");return["jan","fev","mar","abr","mai","jun","jul","ago","set","out","nov","dez"][Number(mm)-1]+"/"+y;};
+  return(<>
+    <Btn onClick={()=>setOpen(true)} v="ghost" sz="sm">📦 Arquivo do mês</Btn>
+    <Modal open={open} onClose={()=>!rodando&&setOpen(false)} title="📦 Arquivo do mês" width={540} fecharFora={!rodando}>
+      <div style={{fontSize:12.5,color:"var(--text2)",lineHeight:1.55,display:"flex",flexDirection:"column",gap:10}}>
+        <div>Baixa um <b>ZIP com as imagens e vídeos</b> dos posts do mês, numa pasta por empresa (com a legenda junto). Depois, se quiser, libera o espaço dos posts já <b>publicados</b>.</div>
+        <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>
+          <span style={{fontWeight:800}}>Mês:</span>
+          <select value={mes} onChange={e=>{setMes(e.target.value);}} disabled={rodando} style={{padding:"6px 10px",borderRadius:8,border:"1px solid var(--border2)",background:"var(--bg2)",color:"var(--text)",fontFamily:"inherit"}}>
+            {(meses.includes(mes)?meses:[mes,...meses]).map(m=><option key={m} value={m}>{nomeMes(m)}</option>)}
+          </select>
+          <span style={{color:"var(--text3)"}}>{postsMes.length} post(s) · {nMidias} arquivo(s)</span>
+        </div>
+        <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
+          <Btn onClick={baixarZip} disabled={rodando||!nMidias} sz="sm" col="#4f46e5">1 — Baixar ZIP</Btn>
+          <Btn onClick={liberar} disabled={rodando||baixado!==mes||!liberaveis.size} v="ghost" sz="sm">2 — Liberar espaço ({liberaveis.size})</Btn>
+        </div>
+        {prog&&<div style={{fontWeight:700,color:"#4f46e5"}}>⏳ {prog}</div>}
+        <div style={{fontSize:11.5,color:"var(--text4)"}}>Só arquivos de posts publicados são apagados, e nunca os que outro post (como uma republicação) ainda usa. Posts em produção, aprovação ou agendados não são afetados.</div>
       </div>
     </Modal>
   </>);
@@ -12223,6 +12347,7 @@ function InstagramPage({toast,data,myCollab,isAdmin,userName}){
     if(status==="publicado"){toast("🤖 “Publicado” é só pelo robô. Agende o post (ou use 🚀 Publicar agora num post agendado).","warn",7000);return;}
     if(atual==="publicado"){toast("✅ Post publicado não volta de etapa.","warn");return;}
     const c=contaDe(p.contaId);
+    if((status==="aprovacao"||status==="agendado")&&igMidiasDoPost(p).some(x=>x.m.arquivadoEm&&!x.orig)){toast("📦 Este post tem mídia arquivada (o arquivo saiu do sistema no Arquivo do mês). Envie a imagem/vídeo de novo no editor.","warn",8000);setEditor(p);return;}
     const grava=(extra)=>atualizar(d=>({...d,posts:d.posts.map(x=>x.id===p.id?igComQuando({...x,...extra,avisado:false,editadoEm:new Date().toISOString(),editadoPor:userName||""}):x)}));
     if(status==="rascunho"){
       if((atual==="agendado"||igAprovadoValido(p))&&!window.confirm("Voltar para Rascunho? A aprovação é desfeita."))return;
@@ -12431,6 +12556,7 @@ function InstagramPage({toast,data,myCollab,isAdmin,userName}){
         <div style={{width:42,height:42,borderRadius:12,background:"linear-gradient(45deg,#f9ce34,#ee2a7b,#6228d7)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:22,color:"#fff"}}>📸</div>
         <div><div className="ig-titulo" style={{fontSize:24,fontWeight:900,color:"var(--text)",lineHeight:1.1}}>Instagram</div><div style={{fontSize:12,color:"var(--text3)"}}>Planejamento e postagem · {contasAtivas.length} conta(s)</div></div>
         <div style={{marginLeft:"auto",display:"flex",gap:8,flexWrap:"wrap"}}>
+          {isAdmin&&<IgArquivoMensal ig={ig} atualizar={atualizar} toast={toast} contaDe={contaDe} userName={userName}/>}
           {isAdmin&&<IgMigrarMidias ig={ig} atualizar={atualizar} toast={toast}/>}
           <Btn onClick={()=>setContasOpen(true)} v="ghost" sz="sm">👤 Contas</Btn>
           <Btn onClick={()=>{if(!contasAtivas.length){toast("Cadastre uma conta primeiro.","warn");setContasOpen(true);return;}novoPost();}} sz="sm" col="#e1306c">＋ Novo post</Btn>

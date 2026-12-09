@@ -10465,6 +10465,7 @@ async function impImportarConta(conta,lista,{modo="novas",atualizar,quem,aoAvanc
     const em=new Date().toISOString();minhas.forEach(x=>{itens[chave(x)]={post:null,em,estado:modo==="base"?"ignorada":"reservada"};});
     return{...(rem||{}),itens};
   });
+  res.jaVistas=midiasDaPasta.length-minhas.length;
   if(modo==="base"){res.ignorados=minhas.length;return res;}
   // 2) legendas atuais: planilhas da pasta principal + .txt
   const linhas=[],textos=[];
@@ -10626,8 +10627,25 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
   React.useEffect(()=>{if(!open)return;(async()=>{const o={};for(const c of contas){const h=await igIdb.get("pasta:"+c.id);if(h&&h.name)o[c.id]=h.name;}setPastas(o);const hg=await igIdb.get("pasta:__geral__");setPastaGeral(hg&&hg.name?hg.name:"");})();},[open]); // eslint-disable-line
   const add=(t)=>setLog(l=>[t,...l].slice(0,40));
   const [ignoradas,setIgnoradas]=React.useState({}); // contaId → quantas imagens foram marcadas para não importar
+  const [registro,setRegistro]=React.useState({});   // itens da linha 26 (para achar imagens cujo post foi excluído)
+  const postsRef=React.useRef(ig.posts);postsRef.current=ig.posts;
+  // calculado sempre com os posts atuais da tela (um post recém-importado nunca conta como excluído)
+  const orfas=React.useMemo(()=>{const ids=new Set((ig.posts||[]).map(p=>p.id)),of={};
+    Object.entries(registro).forEach(([k,v])=>{if(v&&v.estado==="importada"&&v.post&&!ids.has(v.post)){const cid=k.split("|")[0];of[cid]=(of[cid]||0)+1;}});return of;},[registro,ig.posts]);
   const carregarIgnoradas=async()=>{try{const{data:row}=await sb.from("app_data").select("payload").eq("id",IMP_ROW_ID).maybeSingle();const o={};
-    Object.entries((row?.payload?.itens)||{}).forEach(([k,v])=>{if(v&&v.estado==="ignorada"){const cid=k.split("|")[0];o[cid]=(o[cid]||0)+1;}});setIgnoradas(o);}catch(e){}};
+    const itens=(row?.payload?.itens)||{};
+    Object.entries(itens).forEach(([k,v])=>{if(v&&v.estado==="ignorada"){const cid=k.split("|")[0];o[cid]=(o[cid]||0)+1;}});
+    setIgnoradas(o);setRegistro(itens);}catch(e){}};
+  // libera no registro as imagens cujo post foi excluído e importa de novo (pasta do cliente ou pasta geral)
+  const reimportarExcluidos=async(conta)=>{
+    if(!window.confirm("Reimportar as "+(orfas[conta.id]||0)+" imagem(ns) de "+conta.nome+" cujo post foi excluído?\n\nElas voltam como posts novos na próxima leitura da pasta."))return;
+    const ids=new Set((postsRef.current||[]).map(p=>p.id));
+    await gravarMesclado(IMP_ROW_ID,(rem)=>{const itens={...((rem&&rem.itens)||{})};Object.keys(itens).forEach(k=>{const v=itens[k];if(k.startsWith(conta.id+"|")&&v&&v.estado==="importada"&&v.post&&!ids.has(v.post))delete itens[k];});return{...(rem||{}),itens};});
+    setRegistro(r=>{const n={...r};Object.keys(n).forEach(k=>{const v=n[k];if(k.startsWith(conta.id+"|")&&v&&v.estado==="importada"&&v.post&&!ids.has(v.post))delete n[k];});return n;});
+    if(temApi&&pastas[conta.id]){setBusy(conta.id);const lista=await lerLembrada(conta);setBusy("");setProg("");if(lista)await executar(conta,lista,"novas");}
+    else if(temApi&&pastaGeral)await importarGeral();
+    else add("↺ "+conta.nome+": liberadas. Agora escolha a pasta e importe.");
+  };
   React.useEffect(()=>{if(open)carregarIgnoradas();},[open]); // eslint-disable-line
   // tira do registro as imagens marcadas para não importar desta conta e importa de novo
   const recuperar=async(conta)=>{
@@ -10647,6 +10665,7 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
     try{
       const r=await impImportarConta(conta,lista,{modo,atualizar,quem:userName?"📁 "+userName:"📁 Importação",aoAvancar:(i,n,nome)=>setProg("Enviando "+i+" de "+n+": "+nome)});
       if(modo==="base")add("✓ "+conta.nome+": "+r.ignorados+" imagem(ns) que já estavam na pasta NÃO foram importadas (para trazê-las, use ↺ ao lado da conta).");
+      else if(!r.importados&&!r.atualizados)add("• "+conta.nome+": nenhuma imagem nova"+(r.jaVistas?" ("+r.jaVistas+" já tinham sido importadas antes"+(orfas[conta.id]?" — se o post foi excluído, use ↺ Reimportar":"")+")":"")+".");
       else add((r.importados?"✅ ":"• ")+conta.nome+": "+r.importados+" importada(s)"+(r.atualizados?", "+r.atualizados+" post(s) completado(s) pela planilha":"")+(r.importados?" — com data vão para Aprovação; sem data ficam em Produção.":"."));
       carregarIgnoradas();
       r.avisos.forEach(a=>add("⚠️ "+conta.nome+": "+a));
@@ -10710,16 +10729,20 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
       const r=await impImportarGeral(lista,contas,{atualizar,quem:quemImp,desde,aoAvancar:(t)=>setProg("Enviando "+t)});
       const comNovidade=r.porConta.filter(x=>x.importados||x.atualizados);
       if(!comNovidade.length)add("• Pasta geral: nenhuma imagem nova"+(desde?" (de "+desde.split("-").reverse().join("/")+" em diante)":"")+".");
+      const vistas=r.porConta.reduce((a,x)=>a+(x.jaVistas||0),0);
+      if(!comNovidade.length&&vistas)add("   ("+vistas+" imagem(ns) já tinham sido importadas antes.)");
       comNovidade.forEach(x=>add((x.importados?"✅ ":"• ")+x.conta.nome+": "+x.importados+" importada(s)"+(x.atualizados?", "+x.atualizados+" post(s) completado(s) pela planilha":"")+"."));
       r.avisos.forEach(a=>add("⚠️ "+a));
       if(r.importados)toast("📁 "+r.importados+" imagem(ns) importada(s) da pasta geral — em Aguardando aprovação.","ok",7000);
+      carregarIgnoradas();
     }catch(e){add("❌ Pasta geral: "+((e&&e.message)||e));}
     setBusy("");setProg("");
   };
   const geralComecar=async(lista,jaLido)=>{
     const g=jaLido!==undefined?jaLido:await geralEstado();
-    if(!g){const hoje=impHojeISO();const tudo=impSepararGeral(lista,contas,""),daqui=impSepararGeral(lista,contas,hoje);
-      setPrimeiraGeral({lista,hoje,nTudo:tudo.nMidias,nHoje:daqui.nMidias,clientes:[...tudo.porConta.values()].map(x=>x.conta.nome),semCliente:tudo.semCliente,fora:tudo.fora});return;}
+    if(!g){const hoje=impHojeISO(),ini=desdeVarrer({});const tudo=impSepararGeral(lista,contas,ini),daqui=impSepararGeral(lista,contas,hoje);
+      const raiz=(lista[0]&&lista[0].raiz)||"",nArq=lista.filter(x=>IMP_IMG.test(x.nome)||IMP_VID.test(x.nome)).length;
+      setPrimeiraGeral({lista,hoje,ini,raiz,nArq,nTudo:tudo.nMidias,nHoje:daqui.nMidias,clientes:[...tudo.porConta.values()].map(x=>x.conta.nome),semCliente:tudo.semCliente,fora:tudo.fora});return;}
     await geralRodar(lista,desdeVarrer(g));
   };
   const geralDecidir=async(desde)=>{
@@ -10731,14 +10754,14 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
     if(!temApi){alvoInput.current={geral:true};inputRef.current&&inputRef.current.click();return;}
     let h;try{h=await window.showDirectoryPicker({id:"mdtec-geral",mode:"read"});}catch(e){return;}
     await igIdb.set("pasta:__geral__",h);setPastaGeral(h.name);
-    setBusy("__geral__");const g=await geralEstado();const lista=await geralLer(h,g?desdeVarrer(g):"");setBusy("");setProg("");
+    setBusy("__geral__");const g=await geralEstado();const lista=await geralLer(h,desdeVarrer(g||{}));setBusy("");setProg("");
     await geralComecar(lista,g);
   };
   const importarGeral=async()=>{
     const h=await igIdb.get("pasta:__geral__");if(!h)return;
     let perm="granted";try{perm=await h.queryPermission({mode:"read"});if(perm!=="granted")perm=await h.requestPermission({mode:"read"});}catch(e){perm="denied";}
     if(perm!=="granted"){toast("Permita o acesso à pasta para importar (no Chrome, marque “Permitir em todas as visitas”).","warn",8000);return;}
-    setBusy("__geral__");const g=await geralEstado();const lista=await geralLer(h,g?desdeVarrer(g):"");setBusy("");setProg("");
+    setBusy("__geral__");const g=await geralEstado();const lista=await geralLer(h,desdeVarrer(g||{}));setBusy("");setProg("");
     await geralComecar(lista,g);
   };
   const esquecerGeral=async()=>{await igIdb.del("pasta:__geral__");setPastaGeral("");};
@@ -10753,12 +10776,17 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
         {!temApi&&<div style={{color:"#92400e",background:"#fef3c7",borderRadius:9,padding:"6px 10px"}}>Este navegador não lembra a pasta: você escolhe a pasta a cada importação. No <b>Chrome</b> ou no <b>Edge</b> do computador ela fica lembrada.</div>}
         {primeiraGeral?<div style={{border:"1.5px solid #a5b4fc",background:"#eef2ff",borderRadius:12,padding:"12px 14px"}}>
           <div style={{fontWeight:900,color:"#4338ca",marginBottom:6}}>Primeira importação da pasta geral</div>
-          <div>Encontrei <b>{primeiraGeral.nTudo}</b> imagem(ns)/vídeo(s) nas pastas de dia{primeiraGeral.clientes.length?<> de <b>{primeiraGeral.clientes.join(", ")}</b></>:null}. Os dias que já passaram provavelmente já foram postados.</div>
+          {primeiraGeral.nTudo===0?<div style={{color:"#9a3412",background:"#fff7ed",borderRadius:9,padding:"8px 10px"}}>
+            ⚠️ Não encontrei imagens na estrutura <b>ano / mês / dia / Cliente</b> nos últimos 60 dias{primeiraGeral.raiz?<> dentro da pasta “<b>{primeiraGeral.raiz}</b>”</>:null}.
+            {primeiraGeral.nArq>0&&primeiraGeral.fora>0?<> A pasta tem {primeiraGeral.nArq} imagem(ns), mas sem o ano e o mês no caminho.</>:null}
+            {" "}Escolha a pasta <b>POST</b> — a que contém as pastas dos anos (2026, 2027…) — em <b>Trocar pasta</b>.{/^\d{1,2}(\D|$)/.test(primeiraGeral.raiz)?<> A pasta “{primeiraGeral.raiz}” parece ser a de um mês ou dia.</>:null}
+          </div>:<div>Encontrei <b>{primeiraGeral.nTudo}</b> imagem(ns)/vídeo(s) nas pastas de dia dos últimos 60 dias{primeiraGeral.clientes.length?<> de <b>{primeiraGeral.clientes.join(", ")}</b></>:null}. Os dias que já passaram provavelmente já foram postados.</div>}
           {primeiraGeral.semCliente.length>0&&<div style={{color:"#92400e",marginTop:6}}>⚠️ Pastas sem cliente correspondente (serão ignoradas): <b>{primeiraGeral.semCliente.slice(0,8).join(", ")}</b>. Dá para ligar pelo campo “Nome da pasta” no Kit da marca.</div>}
           <div style={{display:"flex",gap:8,marginTop:10,flexWrap:"wrap"}}>
-            <Btn onClick={()=>geralDecidir(primeiraGeral.hoje)} sz="sm" col="#4f46e5">✅ Só de hoje em diante ({primeiraGeral.nHoje})</Btn>
-            <Btn onClick={()=>{if(window.confirm("Importar TODAS as "+primeiraGeral.nTudo+" imagens, inclusive de dias que já passaram? Cada uma vira um post em aprovação."))geralDecidir("");}} v="ghost" sz="sm">Tudo, inclusive dias passados ({primeiraGeral.nTudo})</Btn>
-            <Btn onClick={()=>setPrimeiraGeral(null)} v="ghost" sz="sm">Cancelar</Btn>
+            {primeiraGeral.nTudo>0&&<><Btn onClick={()=>geralDecidir(primeiraGeral.hoje)} sz="sm" col="#4f46e5">✅ Só de hoje em diante ({primeiraGeral.nHoje})</Btn>
+            <Btn onClick={()=>{if(window.confirm("Importar as "+primeiraGeral.nTudo+" imagens dos últimos 60 dias, inclusive de dias que já passaram? Cada uma vira um post em aprovação."))geralDecidir(primeiraGeral.ini);}} v="ghost" sz="sm">Também os dias passados ({primeiraGeral.nTudo})</Btn></>}
+            {primeiraGeral.nTudo===0&&temApi&&<Btn onClick={()=>{setPrimeiraGeral(null);escolherGeral();}} sz="sm" col="#0369a1">📁 Escolher a pasta POST</Btn>}
+            <Btn onClick={()=>setPrimeiraGeral(null)} v="ghost" sz="sm">{primeiraGeral.nTudo===0?"Fechar":"Cancelar"}</Btn>
           </div>
         </div>:primeira?<div style={{border:"1.5px solid #7dd3fc",background:"#f0f9ff",borderRadius:12,padding:"12px 14px"}}>
           <div style={{fontWeight:900,color:"#0369a1",marginBottom:6}}>Primeira importação de {primeira.conta.nome}</div>
@@ -10790,6 +10818,7 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
               <span style={{marginLeft:"auto",display:"flex",gap:6}}>
                 {busy===c.id?<span style={{color:"#4f46e5",fontWeight:700}}>⏳ {prog}</span>:<>
                   {desfaziveis(c).length>0&&<button disabled={!!busy} onClick={()=>desfazer(c)} title="Remove os posts importados que ainda não foram agendados/publicados (para importar de novo)" style={btn("#b91c1c","#fef2f2")}>↩ Desfazer ({desfaziveis(c).length})</button>}
+                  {orfas[c.id]>0&&<button disabled={!!busy} onClick={()=>reimportarExcluidos(c)} title="Imagens já importadas cujo post foi excluído à mão" style={btn("#9a3412","#ffedd5")}>↺ Reimportar {orfas[c.id]} de post excluído</button>}
                   {ignoradas[c.id]>0&&<button disabled={!!busy} onClick={()=>recuperar(c)} title="Imagens que ficaram de fora na primeira importação" style={btn("#9a3412","#ffedd5")}>↺ Trazer {ignoradas[c.id]} que ficaram de fora</button>}
                   {temApi&&pastas[c.id]&&<button disabled={!!busy} onClick={()=>importarNovas(c)} style={btn("#4f46e5","#eef2ff")}>⬇ Importar novas</button>}
                   <button disabled={!!busy} onClick={()=>escolher(c)} style={btn("#0369a1","#e0f2fe")}>{temApi?(pastas[c.id]?"Trocar pasta":"Escolher pasta"):"Escolher pasta e importar"}</button>
@@ -14880,7 +14909,7 @@ function App(){
           })}
         </nav>
         <div className="sb-bottom" style={{padding:"10px 10px 14px",borderTop:"1px solid rgba(255,255,255,.06)"}}>
-          {!sideCol&&<div title="Versão do sistema publicada — confira se todos estão na mesma" style={{fontSize:9.5,color:"rgba(255,255,255,.35)",textAlign:"center",marginBottom:6}}>{window.__MDTEC_VERSAO||"v.00.1.4.7"}</div>}
+          {!sideCol&&<div title="Versão do sistema publicada — confira se todos estão na mesma" style={{fontSize:9.5,color:"rgba(255,255,255,.35)",textAlign:"center",marginBottom:6}}>{window.__MDTEC_VERSAO||"v.00.1.4.8"}</div>}
           {/* Usuário logado */}
           {!sideCol&&(
             <div style={{display:"flex",alignItems:"center",gap:8,padding:"8px 10px",borderRadius:9,background:"rgba(255,255,255,.04)",marginBottom:8}}>

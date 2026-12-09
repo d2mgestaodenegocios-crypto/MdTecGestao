@@ -13,7 +13,7 @@ Sistema de gerenciamento de tarefas da MdTec — multiusuário, tempo real.
 | `index.html` | O sistema (código-fonte, com JSX) |
 | `build.mjs` | Converte o JSX e gera `dist/` (a Vercel roda sozinha via `vercel.json`) |
 | `index.ts` | Edge Function `instagram` do Supabase (robô de publicação) — publicada no Supabase, não na Vercel |
-| `onedrive.ts` | Edge Function `onedrive` do Supabase (robô que importa imagens do OneDrive) — ver `GUIA-ROBO-ONEDRIVE.md` |
+| `onedrive.ts` | (opcional) Edge Function `onedrive` — robô automático do OneDrive; ver `GUIA-ROBO-ONEDRIVE.md`. A importação manual (📁 Importar da pasta) já está no `index.html` — ver `GUIA-IMPORTAR-PASTA.md` |
 | `modelos/` | Arquivos para baixar pelo sistema (modelo da planilha de legendas) — copiados para `dist/` no build |
 | `sql/` | Scripts do banco, numerados na ordem de uso (ver `GUIA-DE-ATUALIZACAO.md`) |
 

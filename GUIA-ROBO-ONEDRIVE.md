@@ -1,4 +1,8 @@
-# Robô do OneDrive — instalação e uso
+# Robô do OneDrive (automático) — OPCIONAL
+
+> Para usar hoje, sem cadastro na Microsoft, veja `GUIA-IMPORTAR-PASTA.md` (📁 Importar da pasta).
+> Este robô roda sozinho a cada 15 min, mas exige registrar um aplicativo na Microsoft (passo 1) — com a conta
+> pessoal carol-ar@live.com o portal recusou em 09/12/2026. Funciona com uma conta Microsoft 365 ou uma conta do Azure.
 
 O robô olha, a cada 15 minutos, as pastas do OneDrive cadastradas no **Kit da Marca** de cada conta do Marketing.
 Cada imagem **nova** vira um post em **Aguardando aprovação**, com a legenda da planilha Excel (ou do `.txt` com o

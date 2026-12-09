@@ -10323,6 +10323,269 @@ function IgArquivoMensal({ig,atualizar,toast,contaDe,userName}){
   </>);
 }
 
+// ── Importar da pasta (pasta do OneDrive sincronizada no computador) ─────────────────────────
+// Mesmas regras do robô do OneDrive, rodando no navegador: imagens/vídeos NOVOS da pasta do cliente viram
+// posts em "Aguardando aprovação"; legenda da planilha .xlsx (ou do .txt com o mesmo nome) + rodapé padrão;
+// subpasta = carrossel. O registro do que já foi importado fica na linha 26 do app_data (fora da lista de
+// posts, para ela continuar leve). A pasta escolhida fica lembrada neste navegador (IndexedDB).
+const IMP_ROW_ID=26;
+const IMP_IMG=/\.(jpe?g|png|webp|gif|heic|heif)$/i, IMP_VID=/\.(mp4|mov|m4v)$/i;
+const IMP_MAX_CARROSSEL=10;
+const impChave=(nome)=>String(nome||"").normalize("NFD").replace(/[̀-ͯ]/g,"").replace(/\.[A-Za-z0-9]{1,5}$/,"").toLowerCase().replace(/[\s_]+/g," ").trim();
+const impOculto=(nome)=>/^[~.]/.test(nome||"")||/^(thumbs\.db|desktop\.ini)$/i.test(nome||"");
+const IMP_ENT={amp:"&",lt:"<",gt:">",quot:'"',apos:"'"};
+const impDesEsc=(s)=>s.replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos);/gi,(_,e)=>e[0]==="#"?String.fromCodePoint(e[1]==="x"||e[1]==="X"?parseInt(e.slice(2),16):parseInt(e.slice(1),10)):IMP_ENT[e.toLowerCase()]);
+const impTextoT=(xml)=>[...xml.matchAll(/<t(?:\s[^>]*)?>([\s\S]*?)<\/t>|<t(?:\s[^>]*)?\/>/g)].map(m=>impDesEsc(m[1]||"")).join("");
+// Lê as linhas de todas as abas que têm a coluna "Imagem" (o .xlsx é um zip de XMLs)
+async function impLerPlanilha(buf){
+  const JSZip=await igCarregarJSZip();const z=await JSZip.loadAsync(buf);
+  const txt=async(p)=>z.file(p)?await z.file(p).async("string"):"";
+  const compart=[...(await txt("xl/sharedStrings.xml")).matchAll(/<si>([\s\S]*?)<\/si>/g)].map(m=>impTextoT(m[1]));
+  const colNum=(ref)=>{let n=0;for(const ch of ref.replace(/\d+/g,""))n=n*26+(ch.charCodeAt(0)-64);return n-1;};
+  const linhas=[];
+  for(const aba of Object.keys(z.files).filter(p=>/^xl\/worksheets\/sheet\d+\.xml$/.test(p)).sort()){
+    const grade=[];
+    for(const lm of (await txt(aba)).matchAll(/<row\b[^>]*>([\s\S]*?)<\/row>/g)){
+      const lin=[];
+      for(const cm of lm[1].matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)){
+        const at=cm[1],corpo=cm[2]||"";const ref=(at.match(/\br="([A-Z]+\d+)"/)||[])[1];const tipo=(at.match(/\bt="(\w+)"/)||[])[1]||"n";
+        const v=(corpo.match(/<v>([\s\S]*?)<\/v>/)||[])[1];let val=null;
+        if(tipo==="s")val=v!=null?(compart[Number(v)]??""):"";
+        else if(tipo==="inlineStr")val=impTextoT((corpo.match(/<is>([\s\S]*?)<\/is>/)||[])[1]||"");
+        else if(tipo==="str"||tipo==="e")val=v!=null?impDesEsc(v):"";
+        else if(tipo==="b")val=v==="1";
+        else val=v!=null&&v!==""?Number(v):null;
+        lin[ref?colNum(ref):lin.length]=val;
+      }
+      grade.push(lin);
+    }
+    const iCab=grade.findIndex(l=>l.some(c=>typeof c==="string"&&impChave(c)==="imagem"));
+    if(iCab<0)continue;
+    const cab=grade[iCab].map(c=>typeof c==="string"?impChave(c):"");
+    for(const l of grade.slice(iCab+1)){const o={};cab.forEach((h,i)=>{if(h)o[h]=l[i];});if(o.imagem!=null&&String(o.imagem).trim()!=="")linhas.push(o);}
+  }
+  return linhas;
+}
+function impData(v,hoje=new Date()){
+  if(v==null||v==="")return "";
+  if(typeof v==="number"&&v>20000&&v<80000)return new Date(Date.UTC(1899,11,30)+Math.floor(v)*86400000).toISOString().slice(0,10);
+  const s=String(v).trim().split(/\s+/)[0];let m=s.match(/^(\d{4})-(\d{2})-(\d{2})/);if(m)return m[1]+"-"+m[2]+"-"+m[3];
+  m=s.match(/^(\d{1,2})[/.-](\d{1,2})(?:[/.-](\d{2,4}))?$/);if(!m)return "";
+  const dia=Number(m[1]),mes=Number(m[2]);if(dia<1||dia>31||mes<1||mes>12)return "";
+  let ano=m[3]?Number(m[3].length===2?"20"+m[3]:m[3]):hoje.getFullYear();
+  if(!m[3]&&new Date(ano,mes-1,dia)<new Date(hoje.getFullYear(),hoje.getMonth(),hoje.getDate()-7))ano++;
+  if(new Date(ano,mes-1,dia).getMonth()!==mes-1)return "";
+  return ano+"-"+String(mes).padStart(2,"0")+"-"+String(dia).padStart(2,"0");
+}
+function impHora(v){
+  if(v==null||v==="")return "";
+  if(typeof v==="number"){const min=Math.round((v%1)*1440)%1440;return String(Math.floor(min/60)).padStart(2,"0")+":"+String(min%60).padStart(2,"0");}
+  const m=String(v).trim().toLowerCase().match(/^(\d{1,2})\s*(?:[:h]\s*(\d{2})?)?\s*(?:min)?$/);if(!m)return "";
+  const h=Number(m[1]),mi=Number(m[2]||0);return h<24&&mi<60?String(h).padStart(2,"0")+":"+String(mi).padStart(2,"0"):"";
+}
+const impTipo=(v)=>{const t=impChave(String(v||"")).replace("stories","story").replace("carousel","carrossel");return["feed","story","reels","carrossel"].includes(t)?t:"";};
+async function impLerTexto(file){
+  const b=new Uint8Array(await file.arrayBuffer());let s;
+  try{s=new TextDecoder("utf-8",{fatal:true}).decode(b);}catch(e){s=new TextDecoder("windows-1252").decode(b);}
+  return s.replace(/^﻿/,"").replace(/\r\n?/g,"\n").trim();
+}
+// planilha primeiro, .txt por cima (o .txt é mais específico)
+function impMapa(linhas,textos){
+  const mapa=new Map();
+  for(const l of linhas)mapa.set(impChave(String(l.imagem)),{legenda:String(l.legenda??"").replace(/\r\n?/g,"\n").trim(),hashtags:String(l.hashtags??"").trim(),data:impData(l.data),hora:impHora(l.hora),tipo:impTipo(l.tipo)});
+  for(const t of textos){const k=impChave(t.nome),a=mapa.get(k);mapa.set(k,{legenda:t.texto,hashtags:a?.hashtags||"",data:a?.data||"",hora:a?.hora||"",tipo:a?.tipo||""});}
+  return mapa;
+}
+const impComRodape=(t,r)=>[String(t||"").trim(),String(r||"").trim()].filter(Boolean).join("\n\n");
+// Cria o post do grupo (id fixo, para a mesma gravação poder ser refeita sem duplicar) ou acrescenta ao carrossel
+function impAplicar(posts,conta,g,leg,quem){
+  if(posts.some(p=>p.id===g.postId||(p.od&&(p.od.itens||[]).includes(g.midias[0].odId))))return posts; // já aplicado
+  const ex=g.ehSub?posts.find(p=>p.od?.grupo===g.chave&&p.status==="aprovacao"&&(p.midias||[]).length<IMP_MAX_CARROSSEL):null;
+  if(ex){const cabe=g.midias.slice(0,IMP_MAX_CARROSSEL-ex.midias.length);
+    return posts.map(p=>p.id===ex.id?{...p,midias:[...p.midias,...cabe],od:{...p.od,itens:[...(p.od.itens||[]),...cabe.map(m=>m.odId)]}}:p);}
+  const m0=g.midias[0];const story=m0.w&&m0.h&&Math.abs(m0.w/m0.h-9/16)<0.03;
+  const tipo=leg?.tipo||(g.ehSub?"carrossel":m0.tipo==="video"?"reels":story?"story":"feed");
+  const legenda=impComRodape(leg?.legenda||"",conta.rodape||"");const hashtags=leg?.hashtags||conta.hashtagsPadrao||"";
+  const data=leg?.data||"",hora=leg?.hora||"09:00";const agora=new Date().toISOString();
+  return[...posts,igComQuando({id:g.postId,contaId:conta.id,tipo,status:"aprovacao",data,hora,legenda,hashtags,primeiroComentario:"",responsavelId:conta.respPadrao||"",
+    midias:g.midias,ajustes:[],notas:"Importado da pasta ("+g.nomeGrupo+").",criadoPor:quem||"📁 Importação",criadoEm:agora,editadoPor:quem||"",editadoEm:agora,
+    origem:"pasta",importAvisado:false,od:{grupo:g.chave,nomeGrupo:g.nomeGrupo,itens:g.midias.map(m=>m.odId),legendaAuto:legenda,hashtagsAuto:hashtags,semLegenda:!leg?.legenda}})];
+}
+// Legenda que chegou depois: só preenche post importado ainda em aprovação cuja legenda ninguém editou
+function impLegendasTardias(posts,conta,mapa){
+  let n=0;
+  const novos=posts.map(p=>{
+    if(!["pasta","onedrive"].includes(p.origem)||p.contaId!==conta.id||p.status!=="aprovacao"||!p.od||p.legenda!==p.od.legendaAuto)return p;
+    const nomes=[p.od.nomeGrupo,...(p.od.itens||[]).map(k=>String(k).split("|").slice(-2,-1)[0]||"").map(c=>c.split("/").pop())].filter(Boolean);
+    const leg=nomes.map(nm=>mapa.get(impChave(nm))).find(Boolean);
+    if(!leg||!leg.legenda)return p;
+    const legenda=impComRodape(leg.legenda,conta.rodape||"");if(legenda===p.legenda)return p;
+    n++;const hOk=p.hashtags===p.od.hashtagsAuto&&leg.hashtags;const dOk=!p.data&&leg.data;
+    return igComQuando({...p,legenda,...(hOk?{hashtags:leg.hashtags}:{}),...(dOk?{data:leg.data,hora:leg.hora||p.hora||"09:00"}:{}),
+      od:{...p.od,legendaAuto:legenda,hashtagsAuto:hOk?leg.hashtags:p.od.hashtagsAuto,semLegenda:false}});
+  });
+  return{posts:novos,atualizados:n};
+}
+// Lista a pasta (até 3 níveis): [{caminho, nome, pai, arquivo}]. pai = subpasta relativa ("" = pasta principal)
+async function impListarHandle(dir,pai="",nivel=0,out=[]){
+  for await(const [nome,h] of dir.entries()){
+    if(impOculto(nome))continue;
+    const caminho=pai?pai+"/"+nome:nome;
+    if(h.kind==="directory"){if(nivel<3)await impListarHandle(h,caminho,nivel+1,out);}
+    else out.push({caminho,nome,pai,arquivo:await h.getFile()});
+  }
+  return out;
+}
+const impListarInput=(files)=>[...files].filter(f=>!impOculto(f.name)).map(f=>{const partes=(f.webkitRelativePath||f.name).split("/").slice(1);const caminho=partes.join("/")||f.name;return{caminho,nome:f.name,pai:partes.slice(0,-1).join("/"),arquivo:f};});
+
+// Importa uma conta. modo: "novas" | "base" (só marca as que já estão como conhecidas)
+async function impImportarConta(conta,lista,{modo="novas",atualizar,quem,aoAvancar}){
+  const res={importados:0,atualizados:0,ignorados:0,avisos:[]};
+  const midiasDaPasta=lista.filter(x=>IMP_IMG.test(x.nome)||IMP_VID.test(x.nome)).sort((a,b)=>a.caminho.localeCompare(b.caminho,"pt-BR",{numeric:true}));
+  const chave=(x)=>conta.id+"|"+x.caminho+"|"+x.arquivo.size;
+  // 1) reserva no registro (linha 26) as que ainda não foram importadas — duas pessoas ao mesmo tempo não pegam a mesma
+  let minhas=[];
+  await gravarMesclado(IMP_ROW_ID,(rem)=>{
+    const itens={...((rem&&rem.itens)||{})};minhas=midiasDaPasta.filter(x=>!itens[chave(x)]);
+    const em=new Date().toISOString();minhas.forEach(x=>{itens[chave(x)]={post:null,em,estado:modo==="base"?"ignorada":"reservada"};});
+    return{...(rem||{}),itens};
+  });
+  if(modo==="base"){res.ignorados=minhas.length;return res;}
+  // 2) legendas atuais: planilhas da pasta principal + .txt
+  const linhas=[],textos=[];
+  for(const x of lista.filter(x=>!x.pai&&/\.xlsx$/i.test(x.nome)&&!impOculto(x.nome))){
+    if(x.arquivo.size>5*1024*1024){res.avisos.push("A planilha “"+x.nome+"” passa de 5 MB e foi ignorada.");continue;}
+    try{linhas.push(...await impLerPlanilha(await x.arquivo.arrayBuffer()));}catch(e){res.avisos.push("Não consegui ler a planilha “"+x.nome+"” (está aberta ou corrompida?).");}
+  }
+  for(const x of lista.filter(x=>/\.txt$/i.test(x.nome)&&x.arquivo.size<=64*1024)){try{textos.push({nome:x.nome,texto:await impLerTexto(x.arquivo)});}catch(e){}}
+  const mapa=impMapa(linhas,textos);
+  // 3) envia as mídias (mesma conversão do envio manual: JPEG até 1440 px) e agrupa por subpasta
+  const grupos=new Map(),falhas=[];
+  for(const [i,x] of minhas.entries()){
+    aoAvancar&&aoAvancar(i+1,minhas.length,x.nome);
+    try{
+      const m=await igEnviarMidia(x.arquivo);m.odId=chave(x);
+      const ehSub=!!x.pai,ch=ehSub?"sub:"+conta.id+"|"+x.pai:"arq:"+chave(x);
+      if(!grupos.has(ch))grupos.set(ch,{chave:ch,ehSub,nomeGrupo:ehSub?x.pai.split("/").pop():x.nome,postId:"imp_"+Date.now().toString(36)+Math.random().toString(36).slice(2,7),midias:[],chaves:[]});
+      grupos.get(ch).midias.push(m);grupos.get(ch).chaves.push(chave(x));
+    }catch(e){
+      falhas.push(chave(x));
+      res.avisos.push("“"+x.nome+"”: "+(/heic|heif/i.test(x.nome)?"foto HEIC (iPhone) não abre no navegador — exporte como JPG.":((e&&e.message)||"não consegui enviar")));
+    }
+  }
+  // 4) grava os posts (e as legendas tardias) numa só gravação; miniaturas vão para o Storage
+  const lista2=[...grupos.values()];
+  await igPrepararThumbs(lista2.map(g=>g.midias));
+  let atualizados=0;
+  const ok=await atualizar(d=>{
+    const c=(d.contas||[]).find(x=>x.id===conta.id)||conta;let posts=d.posts;
+    for(const g of lista2){const leg=(g.ehSub?mapa.get(impChave(g.nomeGrupo)):null)||mapa.get(impChave(g.midias[0].nome))||mapa.get(impChave(String(g.chaves[0]).split("|")[1].split("/").pop()));
+      posts=impAplicar(posts,c,{...g,midias:igTrocarThumbs(g.midias)},leg,quem);}
+    const r=impLegendasTardias(posts,c,mapa);atualizados=r.atualizados;
+    return{...d,posts:r.posts};
+  },"⚠️ As imagens foram enviadas, mas não consegui criar os posts. Tente importar de novo.");
+  // 5) registro final: importadas ganham o post; falhas/erro de gravação liberam a reserva (tentam de novo depois)
+  const postDe={};lista2.forEach(g=>g.chaves.forEach(k=>{postDe[k]=g.postId;}));
+  await gravarMesclado(IMP_ROW_ID,(rem)=>{const itens={...((rem&&rem.itens)||{})};
+    minhas.forEach(x=>{const k=chave(x);if(ok&&postDe[k])itens[k]={...itens[k],post:postDe[k],estado:"importada"};else if(falhas.includes(k)&&/heic|heif/i.test(x.nome))itens[k]={...itens[k],estado:"erro"};else delete itens[k];});
+    return{...(rem||{}),itens};}).catch(()=>{});
+  if(ok){res.importados=Object.keys(postDe).length;res.atualizados=atualizados;}
+  // avisos úteis: linha da planilha sem imagem com aquele nome
+  const nomes=new Set(lista.map(x=>impChave(x.nome)));lista.forEach(x=>{if(x.pai)x.pai.split("/").forEach(p=>nomes.add(impChave(p)));});
+  const sem=linhas.map(l=>String(l.imagem)).filter(nm=>!nomes.has(impChave(nm)));
+  if(sem.length)res.avisos.push("A planilha cita imagem que não está na pasta: "+sem.slice(0,5).join(", ")+(sem.length>5?"…":""));
+  return res;
+}
+
+function IgImportarPasta({ig,atualizar,toast,userName}){
+  const [open,setOpen]=React.useState(false);
+  const [pastas,setPastas]=React.useState({});      // contaId → nome da pasta lembrada neste navegador
+  const [busy,setBusy]=React.useState("");          // contaId em andamento
+  const [prog,setProg]=React.useState("");
+  const [primeira,setPrimeira]=React.useState(null); // {conta, lista, n} — 1ª vez: importar as que já estão?
+  const [log,setLog]=React.useState([]);
+  const temApi=typeof window!=="undefined"&&typeof window.showDirectoryPicker==="function";
+  const contas=(ig.contas||[]).filter(c=>c.ativa!==false);
+  const inputRef=React.useRef(null);const alvoInput=React.useRef(null);
+  React.useEffect(()=>{if(!open)return;(async()=>{const o={};for(const c of contas){const h=await igIdb.get("pasta:"+c.id);if(h&&h.name)o[c.id]=h.name;}setPastas(o);})();},[open]); // eslint-disable-line
+  const add=(t)=>setLog(l=>[t,...l].slice(0,40));
+  const executar=async(conta,lista,modo)=>{
+    setBusy(conta.id);setProg("Lendo a pasta…");
+    try{
+      const r=await impImportarConta(conta,lista,{modo,atualizar,quem:userName?"📁 "+userName:"📁 Importação",aoAvancar:(i,n,nome)=>setProg("Enviando "+i+" de "+n+": "+nome)});
+      if(modo==="base")add("✓ "+conta.nome+": "+r.ignorados+" imagem(ns) que já estavam na pasta foram ignoradas. As próximas entram na importação.");
+      else add((r.importados?"✅ ":"• ")+conta.nome+": "+r.importados+" importada(s)"+(r.atualizados?", "+r.atualizados+" legenda(s) completada(s)":"")+".");
+      r.avisos.forEach(a=>add("⚠️ "+conta.nome+": "+a));
+      if(r.importados)toast("📁 "+r.importados+" post(s) de "+conta.nome+" em Aguardando aprovação.","ok",6000);
+    }catch(e){add("❌ "+conta.nome+": "+((e&&e.message)||e));}
+    setBusy("");setProg("");
+  };
+  // decide se é a 1ª vez desta conta (nada no registro) → pergunta o que fazer com o que já está na pasta
+  const importar=async(conta,lista)=>{
+    const{data:row}=await sb.from("app_data").select("payload").eq("id",IMP_ROW_ID).maybeSingle();
+    const itens=(row?.payload?.itens)||{};const jaTem=Object.keys(itens).some(k=>k.startsWith(conta.id+"|"));
+    const n=lista.filter(x=>IMP_IMG.test(x.nome)||IMP_VID.test(x.nome)).length;
+    if(!jaTem&&n>0){setPrimeira({conta,lista,n});return;}
+    await executar(conta,lista,"novas");
+  };
+  const lerLembrada=async(conta)=>{
+    const h=await igIdb.get("pasta:"+conta.id);if(!h)return null;
+    let perm="granted";try{perm=await h.queryPermission({mode:"read"});if(perm!=="granted")perm=await h.requestPermission({mode:"read"});}catch(e){perm="denied";}
+    if(perm!=="granted"){toast("Permita o acesso à pasta para importar (no Chrome, marque “Permitir em todas as visitas”).","warn",8000);return null;}
+    setProg("Lendo a pasta…");return impListarHandle(h);
+  };
+  const escolher=async(conta)=>{
+    if(!temApi){alvoInput.current=conta;inputRef.current&&inputRef.current.click();return;}
+    let h;try{h=await window.showDirectoryPicker({id:"mdtec-"+String(conta.id).slice(0,24),mode:"read"});}catch(e){return;} // cancelou
+    await igIdb.set("pasta:"+conta.id,h);setPastas(p=>({...p,[conta.id]:h.name}));
+    setBusy(conta.id);setProg("Lendo a pasta…");const lista=await impListarHandle(h);setBusy("");setProg("");
+    await importar(conta,lista);
+  };
+  const importarNovas=async(conta)=>{
+    setBusy(conta.id);const lista=await lerLembrada(conta);setBusy("");setProg("");
+    if(lista)await importar(conta,lista);
+  };
+  const importarTodas=async()=>{for(const c of contas.filter(c=>pastas[c.id])){const lista=await lerLembrada(c);if(lista)await executar(c,lista,"novas");}};
+  const esquecer=async(conta)=>{await igIdb.del("pasta:"+conta.id);setPastas(p=>{const o={...p};delete o[conta.id];return o;});};
+  const btn=(cor,fundo)=>({border:"1px solid "+cor,background:fundo,color:cor,borderRadius:8,padding:"3px 10px",fontSize:11.5,fontWeight:800,cursor:busy?"default":"pointer",fontFamily:"inherit"});
+  return(<>
+    <Btn onClick={()=>setOpen(true)} v="ghost" sz="sm">📁 Importar da pasta</Btn>
+    <input ref={inputRef} type="file" webkitdirectory="" directory="" multiple style={{display:"none"}} onChange={async e=>{const c=alvoInput.current;const lista=impListarInput(e.target.files||[]);e.target.value="";if(c&&lista.length)await importar(c,lista);}}/>
+    <Modal open={open} onClose={()=>!busy&&!primeira&&setOpen(false)} title="📁 Importar da pasta" width={620} fecharFora={!busy&&!primeira}>
+      <div style={{fontSize:12.5,color:"var(--text2)",lineHeight:1.55,display:"flex",flexDirection:"column",gap:12}}>
+        <div>Escolha a pasta de cada cliente (a do OneDrive sincronizada no computador). As imagens e vídeos <b>novos</b> viram posts em <b>Aguardando aprovação</b>, com a legenda da planilha (ou do .txt com o mesmo nome) e o rodapé padrão do Kit da Marca. <b>Subpasta = carrossel.</b> Nada é alterado na pasta.</div>
+        {!temApi&&<div style={{color:"#92400e",background:"#fef3c7",borderRadius:9,padding:"6px 10px"}}>Este navegador não lembra a pasta: você escolhe a pasta a cada importação. No <b>Chrome</b> ou no <b>Edge</b> do computador ela fica lembrada.</div>}
+        {primeira?<div style={{border:"1.5px solid #7dd3fc",background:"#f0f9ff",borderRadius:12,padding:"12px 14px"}}>
+          <div style={{fontWeight:900,color:"#0369a1",marginBottom:6}}>Primeira importação de {primeira.conta.nome}</div>
+          <div>A pasta já tem <b>{primeira.n}</b> imagem(ns)/vídeo(s). O que fazer com elas?</div>
+          <div style={{display:"flex",gap:8,marginTop:10,flexWrap:"wrap"}}>
+            <Btn onClick={async()=>{const p=primeira;setPrimeira(null);await executar(p.conta,p.lista,"novas");}} sz="sm" col="#0284c7">Importar todas agora ({primeira.n} post{primeira.n>1?"s":""})</Btn>
+            <Btn onClick={async()=>{const p=primeira;setPrimeira(null);await executar(p.conta,p.lista,"base");}} v="ghost" sz="sm">Ignorar estas — só as próximas</Btn>
+            <Btn onClick={()=>setPrimeira(null)} v="ghost" sz="sm">Cancelar</Btn>
+          </div>
+        </div>:<>
+          <div style={{display:"flex",flexDirection:"column"}}>
+            {contas.map(c=>(<div key={c.id} style={{display:"flex",gap:8,alignItems:"center",padding:"7px 0",borderTop:"1px solid var(--border)",flexWrap:"wrap"}}>
+              <IgAvatar conta={c} size={24}/><b style={{minWidth:120}}>{c.nome}</b>
+              <span style={{color:pastas[c.id]?"var(--text3)":"var(--text4)"}}>{pastas[c.id]?"📁 "+pastas[c.id]:"nenhuma pasta escolhida"}</span>
+              <span style={{marginLeft:"auto",display:"flex",gap:6}}>
+                {busy===c.id?<span style={{color:"#4f46e5",fontWeight:700}}>⏳ {prog}</span>:<>
+                  {temApi&&pastas[c.id]&&<button disabled={!!busy} onClick={()=>importarNovas(c)} style={btn("#4f46e5","#eef2ff")}>⬇ Importar novas</button>}
+                  <button disabled={!!busy} onClick={()=>escolher(c)} style={btn("#0369a1","#e0f2fe")}>{temApi?(pastas[c.id]?"Trocar pasta":"Escolher pasta"):"Escolher pasta e importar"}</button>
+                  {temApi&&pastas[c.id]&&<button disabled={!!busy} onClick={()=>esquecer(c)} title="Esquecer a pasta neste computador" style={btn("#94a3b8","var(--bg2)")}>✕</button>}
+                </>}
+              </span>
+            </div>))}
+          </div>
+          {temApi&&Object.keys(pastas).length>1&&<div><Btn onClick={importarTodas} disabled={!!busy} sz="sm" col="#4f46e5">⬇ Importar novas de todas as contas</Btn></div>}
+        </>}
+        <div style={{fontSize:11.5,color:"var(--text4)"}}>Planilha: colunas <b>Imagem</b> e <b>Legenda</b> (opcionais: Hashtags, Data, Hora, Tipo). Com a <b>Data</b> preenchida, o post já chega com o dia e dá baixa no checklist do Kanban. <a href="/modelos/modelo-legendas-onedrive.xlsx" download style={{color:"#15803d",fontWeight:800}}>⬇ Modelo de planilha</a></div>
+        {log.length>0&&<div style={{maxHeight:180,overflowY:"auto",background:"var(--bg3)",borderRadius:9,padding:"8px 10px",fontSize:12}}>{log.map((t,i)=><div key={i}>{t}</div>)}</div>}
+      </div>
+    </Modal>
+  </>);
+}
+
 // ── Painel do robô do OneDrive (administrador) ──────────────────────
 function IgOneDrivePainel({ig,toast}){
   const [open,setOpen]=React.useState(false);const [st,setSt]=React.useState(null);const [busy,setBusy]=React.useState("");
@@ -11374,8 +11637,8 @@ function IgKitCadastro({c,upd,toast,inp,lbl}){
         <div><span style={{...lbl,color:"#b45309"}}>⚠️ Pontos de atenção</span><textarea value={c.atencao||""} onChange={e=>upd(c.id,"atencao",e.target.value)} rows={4} placeholder="Ex.: não usar a logo antiga; não citar preços; sempre colocar o WhatsApp; evitar fundo vermelho…" style={{...inp,resize:"vertical",lineHeight:1.45,borderColor:c.atencao?"#fcd34d":undefined,background:c.atencao?"#fffbeb":undefined}}/></div>
       </div>
       <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(260px,1fr))",gap:8}}>
-        <IgPastaOneDrive c={c} upd={upd} toast={toast} inp={inp} lbl={lbl}/>
-        <div><span style={lbl}>Rodapé padrão (entra no fim das legendas importadas)</span><textarea value={c.rodape||""} onChange={e=>upd(c.id,"rodape",e.target.value)} rows={3} placeholder="📍 Endereço · WhatsApp (11) 9…" style={{...inp,resize:"vertical",lineHeight:1.45}}/></div>
+        {window.__odInstalado&&<IgPastaOneDrive c={c} upd={upd} toast={toast} inp={inp} lbl={lbl}/>}
+        <div style={window.__odInstalado?undefined:{gridColumn:"1 / -1"}}><span style={lbl}>Rodapé padrão (entra no fim das legendas importadas)</span><textarea value={c.rodape||""} onChange={e=>upd(c.id,"rodape",e.target.value)} rows={3} placeholder="📍 Endereço · WhatsApp (11) 9…" style={{...inp,resize:"vertical",lineHeight:1.45}}/></div>
       </div>
     </div>}
   </div>);
@@ -12440,8 +12703,13 @@ function IgPublicados({posts,contaDe,isAdmin,onAbrir,onArquivar,nomeColab}){
   </div>);
 }
 
+// O robô automático do OneDrive é opcional: a tela dele só aparece se a função estiver instalada no Supabase
+let _odInstaladoP=null;
+const odVerificarInstalado=()=>_odInstaladoP||(_odInstaladoP=odApi("estado").then(r=>{window.__odInstalado=!!(r&&r.ok);return window.__odInstalado;}).catch(()=>false));
 function InstagramPage({toast,data,myCollab,isAdmin,userName}){
   const {ig,carregado,atualizar}=useInstagramData(toast);
+  const [odInstalado,setOdInstalado]=React.useState(!!window.__odInstalado);
+  React.useEffect(()=>{if(isAdmin)odVerificarInstalado().then(setOdInstalado);},[isAdmin]);
   const metricas=useIgMetricas();
   const collaborators=data?.collaborators||[];const companies=data?.companies||[];
   const myId=myCollab?.id||"";
@@ -12657,7 +12925,7 @@ function InstagramPage({toast,data,myCollab,isAdmin,userName}){
             {p.status!=="publicado"&&igAuto(p,c)&&!at&&!["erro","processando","publicando"].includes(igRobo(p).estado)&&<span title={"Publica sozinho em @"+c.conexao.username} style={{fontSize:10,fontWeight:800,color:"#4338ca",background:"#eef2ff",borderRadius:20,padding:"1px 7px"}}>🤖 automático</span>}
             {temAlerta(p)&&<span title={(alertasMap[p.id]||p.alertas||[]).join(" · ")} style={{fontSize:10,fontWeight:800,color:"#b91c1c",background:"#fee2e2",border:"1px solid #fca5a5",borderRadius:20,padding:"1px 7px"}}>🛡 conta errada?</span>}
             {p.status==="agendado"&&!c?.conexao&&<span style={{fontSize:10,fontWeight:800,color:"#9a3412",background:"#fff7ed",borderRadius:20,padding:"1px 7px"}}>🔌 conta desconectada</span>}
-            {p.origem==="onedrive"&&p.status!=="publicado"&&<span title={"Importado do OneDrive"+(p.od?.nomeGrupo?": "+p.od.nomeGrupo:"")} style={{fontSize:10,fontWeight:800,color:"#0369a1",background:"#e0f2fe",borderRadius:20,padding:"1px 7px"}}>☁️ OneDrive</span>}
+            {(p.origem==="onedrive"||p.origem==="pasta")&&p.status!=="publicado"&&<span title={(p.origem==="pasta"?"Importado da pasta":"Importado do OneDrive")+(p.od?.nomeGrupo?": "+p.od.nomeGrupo:"")} style={{fontSize:10,fontWeight:800,color:"#0369a1",background:"#e0f2fe",borderRadius:20,padding:"1px 7px"}}>{p.origem==="pasta"?"📁 Da pasta":"☁️ OneDrive"}</span>}
             {p.od?.semLegenda&&p.legenda===p.od.legendaAuto&&p.status!=="publicado"&&<span title="A planilha/arquivo .txt não tinha legenda para esta imagem" style={{fontSize:10,fontWeight:800,color:"#92400e",background:"#fef3c7",borderRadius:20,padding:"1px 7px"}}>✍️ falta legenda</span>}
             {p.status==="agendado"&&c?.conexao&&(p.midias||[]).length>0&&<button onClick={e=>{e.stopPropagation();setPostar(p);}} style={{marginLeft:"auto",border:"none",background:"#4f46e5",color:"#fff",borderRadius:7,padding:"3px 9px",fontSize:10.5,fontWeight:800,cursor:"pointer",fontFamily:"inherit"}}>🚀 Publicar</button>}
             {(()=>{const fam=igFamiliaRepub(p,ig.posts);if(!fam.reps.length)return null;return<span title={p.republicadoDe?"Esta é uma republicação":"Republicado "+fam.reps.length+"×: "+fam.reps.map(x=>x.publicadoEm?new Date(x.publicadoEm).toLocaleDateString("pt-BR"):x.data?igFmtDataCurta(x.data):"sem data").join(", ")} style={{fontSize:10.5,fontWeight:800,color:"#6d28d9",background:"#f5f3ff",borderRadius:6,padding:"1px 6px"}}>🔁{p.republicadoDe?" republicação":" "+fam.reps.length+"×"}</span>;})()}
@@ -12788,7 +13056,8 @@ function InstagramPage({toast,data,myCollab,isAdmin,userName}){
         <div style={{width:42,height:42,borderRadius:12,background:"linear-gradient(45deg,#f9ce34,#ee2a7b,#6228d7)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:22,color:"#fff"}}>📸</div>
         <div><div className="ig-titulo" style={{fontSize:24,fontWeight:900,color:"var(--text)",lineHeight:1.1}}>Instagram</div><div style={{fontSize:12,color:"var(--text3)"}}>Planejamento e postagem · {contasAtivas.length} conta(s)</div></div>
         <div style={{marginLeft:"auto",display:"flex",gap:8,flexWrap:"wrap"}}>
-          {isAdmin&&<IgOneDrivePainel ig={ig} toast={toast}/>}
+          <IgImportarPasta ig={ig} atualizar={atualizar} toast={toast} userName={userName}/>
+          {isAdmin&&odInstalado&&<IgOneDrivePainel ig={ig} toast={toast}/>}
           {isAdmin&&<IgArquivoMensal ig={ig} atualizar={atualizar} toast={toast} contaDe={contaDe} userName={userName}/>}
           {isAdmin&&<IgMigrarMidias ig={ig} atualizar={atualizar} toast={toast}/>}
           <Btn onClick={()=>setContasOpen(true)} v="ghost" sz="sm">👤 Contas</Btn>
@@ -12874,13 +13143,14 @@ function InstagramAvisos({addNotification,myCollabId,toast,onNavigate}){
           if(quem&&quem===myCollabId)toast&&toast(txt,"err",10000);
         }
         // posts novos vindos do OneDrive → avisa o responsável padrão da conta (uma vez, agrupado por conta)
-        if(posts.some(p=>p.origem==="onedrive"&&p.importAvisado===false)){
+        const importado=(x)=>(x.origem==="onedrive"||x.origem==="pasta")&&x.importAvisado===false;
+        if(posts.some(importado)){
           let marcados=[];
-          await gravarMesclado(IG_ROW_ID,(rem)=>{marcados=[];const ps=Array.isArray(rem?.posts)?rem.posts:[];return{...(rem||{}),posts:ps.map(x=>{if(x.origem==="onedrive"&&x.importAvisado===false){marcados.push(x);return{...x,importAvisado:true};}return x;})};});
+          await gravarMesclado(IG_ROW_ID,(rem)=>{marcados=[];const ps=Array.isArray(rem?.posts)?rem.posts:[];return{...(rem||{}),posts:ps.map(x=>{if(importado(x)){marcados.push(x);return{...x,importAvisado:true};}return x;})};});
           const porConta={};marcados.forEach(p=>{(porConta[p.contaId]=porConta[p.contaId]||[]).push(p);});
           for(const [cid,lista] of Object.entries(porConta)){
             const c=contas.find(x=>x.id===cid);const quem=c?.respPadrao||lista[0].responsavelId||"";
-            const txt=`☁️ ${lista.length} post(s) novo(s) do OneDrive aguardando aprovação em ${c?"@"+(c.usuario||c.nome).replace(/^@/,""):"Instagram"}`;
+            const txt=`${lista[0].origem==="pasta"?"📁":"☁️"} ${lista.length} post(s) novo(s) ${lista[0].origem==="pasta"?"importado(s) da pasta":"do OneDrive"} aguardando aprovação em ${c?"@"+(c.usuario||c.nome).replace(/^@/,""):"Instagram"}`;
             if(quem)addNotification({toId:quem,icon:"☁️",page:"instagram",text:txt});
             if(quem&&quem===myCollabId)toast&&toast(txt,"ok",8000);
           }

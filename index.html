@@ -10432,26 +10432,34 @@ function impLegendasTardias(posts,conta,mapa){
   return{posts:novos,atualizados:n};
 }
 // Lista a pasta (até 3 níveis): [{caminho, nome, pai, arquivo}]. pai = subpasta relativa ("" = pasta principal)
-async function impListarHandle(dir,pai="",nivel=0,out=[]){
+// raiz = nome da pasta escolhida: entra na identificação, para pastas diferentes com subpastas de mesmo nome não se misturarem
+async function impListarHandle(dir,pai="",nivel=0,out=[],raiz=dir.name){
   for await(const [nome,h] of dir.entries()){
     if(impOculto(nome))continue;
     const caminho=pai?pai+"/"+nome:nome;
-    if(h.kind==="directory"){if(nivel<3)await impListarHandle(h,caminho,nivel+1,out);}
-    else out.push({caminho,nome,pai,arquivo:await h.getFile()});
+    if(h.kind==="directory"){if(nivel<3)await impListarHandle(h,caminho,nivel+1,out,raiz);}
+    else out.push({caminho,nome,pai,raiz,arquivo:await h.getFile()});
   }
   return out;
 }
-const impListarInput=(files)=>[...files].filter(f=>!impOculto(f.name)).map(f=>{const partes=(f.webkitRelativePath||f.name).split("/").slice(1);const caminho=partes.join("/")||f.name;return{caminho,nome:f.name,pai:partes.slice(0,-1).join("/"),arquivo:f};});
+const impListarInput=(files)=>[...files].filter(f=>!impOculto(f.name)).map(f=>{const tudo=(f.webkitRelativePath||f.name).split("/");const partes=tudo.slice(1);const caminho=partes.join("/")||f.name;return{caminho,nome:f.name,pai:partes.slice(0,-1).join("/"),raiz:tudo.length>1?tudo[0]:"",arquivo:f};});
+const igMidiaUsadaEmOutro=(m,posts)=>(posts||[]).some(x=>(x.midias||[]).some(y=>y.id===m.id||(y.original&&y.original.id===m.id))||(x.capa&&x.capa.midia&&x.capa.midia.id===m.id));
+// subpastas com o nome de OUTRO cliente: provavelmente escolheram a pasta geral na linha errada
+function impPastasDeOutros(lista,conta,contas){
+  const subs=new Set(lista.filter(x=>x.pai).map(x=>impChave(x.pai.split("/")[0])));
+  return(contas||[]).filter(c=>c.id!==conta.id).filter(c=>[c.nome,c.usuario].filter(Boolean).some(n=>subs.has(impChave(String(n).replace(/^@/,"")))));
+}
 
 // Importa uma conta. modo: "novas" | "base" (só marca as que já estão como conhecidas)
 async function impImportarConta(conta,lista,{modo="novas",atualizar,quem,aoAvancar}){
   const res={importados:0,atualizados:0,ignorados:0,avisos:[]};
   const midiasDaPasta=lista.filter(x=>IMP_IMG.test(x.nome)||IMP_VID.test(x.nome)).sort((a,b)=>a.caminho.localeCompare(b.caminho,"pt-BR",{numeric:true}));
-  const chave=(x)=>conta.id+"|"+x.caminho+"|"+x.arquivo.size;
+  const chave=(x)=>conta.id+"|"+(x.raiz?x.raiz+"/":"")+x.caminho+"|"+x.arquivo.size;
+  const chaveAntiga=(x)=>conta.id+"|"+x.caminho+"|"+x.arquivo.size; // formato da 1ª versão (sem a pasta principal)
   // 1) reserva no registro (linha 26) as que ainda não foram importadas — duas pessoas ao mesmo tempo não pegam a mesma
   let minhas=[];
   await gravarMesclado(IMP_ROW_ID,(rem)=>{
-    const itens={...((rem&&rem.itens)||{})};minhas=midiasDaPasta.filter(x=>!itens[chave(x)]);
+    const itens={...((rem&&rem.itens)||{})};minhas=midiasDaPasta.filter(x=>!itens[chave(x)]&&!itens[chaveAntiga(x)]);
     const em=new Date().toISOString();minhas.forEach(x=>{itens[chave(x)]={post:null,em,estado:modo==="base"?"ignorada":"reservada"};});
     return{...(rem||{}),itens};
   });
@@ -10470,7 +10478,7 @@ async function impImportarConta(conta,lista,{modo="novas",atualizar,quem,aoAvanc
     aoAvancar&&aoAvancar(i+1,minhas.length,x.nome);
     try{
       const m=await igEnviarMidia(x.arquivo);m.odId=chave(x);
-      const ehSub=!!x.pai,ch=ehSub?"sub:"+conta.id+"|"+x.pai:"arq:"+chave(x);
+      const ehSub=!!x.pai,ch=ehSub?"sub:"+conta.id+"|"+(x.raiz?x.raiz+"/":"")+x.pai:"arq:"+chave(x);
       if(!grupos.has(ch))grupos.set(ch,{chave:ch,ehSub,nomeGrupo:ehSub?x.pai.split("/").pop():x.nome,postId:"imp_"+Date.now().toString(36)+Math.random().toString(36).slice(2,7),midias:[],chaves:[]});
       grupos.get(ch).midias.push(m);grupos.get(ch).chaves.push(chave(x));
     }catch(e){
@@ -10545,6 +10553,8 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
   };
   // decide se é a 1ª vez desta conta (nada no registro) → pergunta o que fazer com o que já está na pasta
   const importar=async(conta,lista)=>{
+    const outros=impPastasDeOutros(lista,conta,contas);
+    if(outros.length){add("⛔ "+conta.nome+": a pasta escolhida tem subpastas de outro(s) cliente(s) ("+outros.map(c=>c.nome).join(", ")+"). Escolha a pasta só deste cliente. Nada foi importado.");toast("⛔ Esta pasta parece ser a de vários clientes. Escolha só a pasta de "+conta.nome+".","err",9000);return;}
     const{data:row}=await sb.from("app_data").select("payload").eq("id",IMP_ROW_ID).maybeSingle();
     const itens=(row?.payload?.itens)||{};const jaTem=Object.keys(itens).some(k=>k.startsWith(conta.id+"|"));
     const n=lista.filter(x=>IMP_IMG.test(x.nome)||IMP_VID.test(x.nome)).length;
@@ -10569,6 +10579,22 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
     if(lista)await importar(conta,lista);
   };
   const importarTodas=async()=>{for(const c of contas.filter(c=>pastas[c.id])){const lista=await lerLembrada(c);if(lista)await executar(c,lista,"novas");}};
+  // desfaz as importações deste cliente que ainda não foram agendadas/publicadas: tira os posts, as imagens e o registro
+  const desfaziveis=(c)=>(ig.posts||[]).filter(p=>p.origem==="pasta"&&p.contaId===c.id&&["rascunho","producao","aprovacao"].includes(p.status));
+  const desfazer=async(conta)=>{
+    const alvo=desfaziveis(conta);if(!alvo.length)return;
+    if(!window.confirm("Desfazer a importação de "+conta.nome+"?\n\nRemove "+alvo.length+" post(s) importado(s) que ainda estão em Rascunho/Produção/Aprovação e as imagens deles. Posts agendados ou publicados não são tocados. Depois você pode importar de novo."))return;
+    setBusy(conta.id);setProg("Desfazendo…");
+    const ids=new Set(alvo.map(p=>p.id));
+    const ok=await atualizar(d=>({...d,posts:(d.posts||[]).filter(p=>!(ids.has(p.id)&&p.origem==="pasta"&&["rascunho","producao","aprovacao"].includes(p.status)))}),"⚠️ Não consegui desfazer. Nada foi alterado.");
+    if(ok){
+      await gravarMesclado(IMP_ROW_ID,(rem)=>{const itens={...((rem&&rem.itens)||{})};Object.keys(itens).forEach(k=>{if(itens[k]&&ids.has(itens[k].post))delete itens[k];});return{...(rem||{}),itens};}).catch(()=>{});
+      const restantes=(ig.posts||[]).filter(p=>!ids.has(p.id));
+      for(const m of alvo.flatMap(p=>p.midias||[]))if(!igMidiaUsadaEmOutro(m,restantes))await igApagarMidia(m);
+      add("↩ "+conta.nome+": "+alvo.length+" post(s) importado(s) removido(s). Pode importar de novo.");
+    }
+    setBusy("");setProg("");
+  };
   const esquecer=async(conta)=>{await igIdb.del("pasta:"+conta.id);setPastas(p=>{const o={...p};delete o[conta.id];return o;});};
   const btn=(cor,fundo)=>({border:"1px solid "+cor,background:fundo,color:cor,borderRadius:8,padding:"3px 10px",fontSize:11.5,fontWeight:800,cursor:busy?"default":"pointer",fontFamily:"inherit"});
   return(<>
@@ -10593,6 +10619,7 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
               <span style={{color:pastas[c.id]?"var(--text3)":"var(--text4)"}}>{pastas[c.id]?"📁 "+pastas[c.id]:"nenhuma pasta escolhida"}</span>
               <span style={{marginLeft:"auto",display:"flex",gap:6}}>
                 {busy===c.id?<span style={{color:"#4f46e5",fontWeight:700}}>⏳ {prog}</span>:<>
+                  {desfaziveis(c).length>0&&<button disabled={!!busy} onClick={()=>desfazer(c)} title="Remove os posts importados que ainda não foram agendados/publicados (para importar de novo)" style={btn("#b91c1c","#fef2f2")}>↩ Desfazer ({desfaziveis(c).length})</button>}
                   {ignoradas[c.id]>0&&<button disabled={!!busy} onClick={()=>recuperar(c)} title="Imagens que ficaram de fora na primeira importação" style={btn("#9a3412","#ffedd5")}>↺ Trazer {ignoradas[c.id]} que ficaram de fora</button>}
                   {temApi&&pastas[c.id]&&<button disabled={!!busy} onClick={()=>importarNovas(c)} style={btn("#4f46e5","#eef2ff")}>⬇ Importar novas</button>}
                   <button disabled={!!busy} onClick={()=>escolher(c)} style={btn("#0369a1","#e0f2fe")}>{temApi?(pastas[c.id]?"Trocar pasta":"Escolher pasta"):"Escolher pasta e importar"}</button>

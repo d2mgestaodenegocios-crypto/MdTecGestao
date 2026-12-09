@@ -10453,7 +10453,7 @@ function impPastasDeOutros(lista,conta,contas){
 
 // Importa uma conta. modo: "novas" | "base" (só marca as que já estão como conhecidas)
 // mapaDe(item)/mapaTardio(post): legendas por item (pasta geral); sem eles, lê as planilhas da pasta do cliente
-async function impImportarConta(conta,lista,{modo="novas",atualizar,quem,aoAvancar,mapaDe=null,mapaTardio=null}){
+async function impImportarConta(conta,lista,{modo="novas",atualizar,quem,resp="",aoAvancar,mapaDe=null,mapaTardio=null}){
   const res={importados:0,atualizados:0,ignorados:0,avisos:[]};
   const midiasDaPasta=lista.filter(x=>IMP_IMG.test(x.nome)||IMP_VID.test(x.nome)).sort((a,b)=>a.caminho.localeCompare(b.caminho,"pt-BR",{numeric:true}));
   const chave=(x)=>conta.id+"|"+(x.raiz?x.raiz+"/":"")+x.caminho+"|"+x.arquivo.size;
@@ -10498,7 +10498,7 @@ async function impImportarConta(conta,lista,{modo="novas",atualizar,quem,aoAvanc
   await igPrepararThumbs(lista2.map(g=>g.midias));
   let atualizados=0;
   const ok=await atualizar(d=>{
-    const c=(d.contas||[]).find(x=>x.id===conta.id)||conta;let posts=d.posts;
+    const c0=(d.contas||[]).find(x=>x.id===conta.id)||conta;const c=resp?{...c0,respPadrao:resp}:c0;let posts=d.posts;
     for(const g of lista2){const mp=g.mapa||new Map();
       let leg=(g.ehSub?mp.get(impChave(g.nomeGrupo)):null)||mp.get(impChave(g.midias[0].nome))||mp.get(impChave(String(g.chaves[0]).split("|")[1].split("/").pop()));
       // data/tipo da estrutura de pastas valem quando a planilha não diz outra coisa
@@ -10595,7 +10595,7 @@ function impSepararGeral(lista,contas,desde="",soData=""){
   }
   return{porConta,semCliente:[...semCliente],ambiguos:[...ambiguos],planilhasDia,fora,nMidias};
 }
-async function impImportarGeral(lista,contas,{atualizar,quem,aoAvancar,desde="",soData=""}){
+async function impImportarGeral(lista,contas,{atualizar,quem,resp="",aoAvancar,desde="",soData=""}){
   const res={importados:0,atualizados:0,avisos:[],porConta:[]};
   const sep=impSepararGeral(lista,contas,desde,soData);
   // legendas: planilha solta na pasta do dia vale para todos os clientes do dia (coluna "Cliente" opcional filtra);
@@ -10612,7 +10612,7 @@ async function impImportarGeral(lista,contas,{atualizar,quem,aoAvancar,desde="",
   const mapas=new Map([...brutos].map(([e,b])=>[e,impMapa(b.linhas,b.textos)]));const vazio=new Map();
   for(const{conta,itens}of sep.porConta.values()){
     if(!itens.some(x=>IMP_IMG.test(x.nome)||IMP_VID.test(x.nome)))continue;
-    const r=await impImportarConta(conta,itens,{modo:"novas",atualizar,quem,aoAvancar:(i,n,nome)=>aoAvancar&&aoAvancar(conta.nome+" — "+i+" de "+n+": "+nome),
+    const r=await impImportarConta(conta,itens,{modo:"novas",atualizar,quem,resp,aoAvancar:(i,n,nome)=>aoAvancar&&aoAvancar(conta.nome+" — "+i+" de "+n+": "+nome),
       mapaDe:(x)=>mapas.get(x.escopo)||vazio,mapaTardio:(p)=>mapas.get(p.od&&p.od.escopo)||null});
     res.importados+=r.importados;res.atualizados+=r.atualizados;res.porConta.push({conta,...r});
     r.avisos.forEach(a=>res.avisos.push(conta.nome+": "+a));
@@ -10631,6 +10631,11 @@ function IgImportarPasta({ig,atualizar,toast,userName,collaborators}){
   const nomesColab=[...new Set([...(collaborators||[]).filter(c=>c&&c.name&&c.active!==false&&c.ativo!==false).map(c=>c.name),...(userName?[userName]:[])])].sort((a,b)=>a.localeCompare(b,"pt-BR"));
   const quemNome=(quem&&nomesColab.includes(quem))?quem:(userName||"");
   const quemImp=quemNome?"📁 "+quemNome:"📁 Importação";
+  // responsável pelos posts importados: "" = o responsável padrão de cada cliente (Contas → Cadastro)
+  const [respSel,setRespSt]=React.useState(()=>{try{return localStorage.getItem("mdtec-imp-resp")||"";}catch(e){return"";}});
+  const setResp=(v)=>{setRespSt(v);try{localStorage.setItem("mdtec-imp-resp",v);}catch(e){}};
+  const colabsResp=(collaborators||[]).filter(c=>c&&c.id&&c.name&&c.active!==false&&c.ativo!==false).sort((a,b)=>a.name.localeCompare(b.name,"pt-BR"));
+  const resp=colabsResp.some(c=>c.id===respSel)?respSel:"";
   const [pastas,setPastas]=React.useState({});      // contaId → nome da pasta lembrada neste navegador
   const [busy,setBusy]=React.useState("");          // contaId em andamento
   const [prog,setProg]=React.useState("");
@@ -10642,7 +10647,10 @@ function IgImportarPasta({ig,atualizar,toast,userName,collaborators}){
   const contas=(ig.contas||[]).filter(c=>c.ativa!==false);
   const inputRef=React.useRef(null);const alvoInput=React.useRef(null);
   React.useEffect(()=>{if(!open)return;(async()=>{const o={};for(const c of contas){const h=await igIdb.get("pasta:"+c.id);if(h&&h.name)o[c.id]=h.name;}setPastas(o);const hg=await igIdb.get("pasta:__geral__");setPastaGeral(hg&&hg.name?hg.name:"");})();},[open]); // eslint-disable-line
-  const add=(t)=>setLog(l=>[t,...l].slice(0,40));
+  const hora=()=>new Date().toLocaleTimeString("pt-BR",{hour:"2-digit",minute:"2-digit"});
+  const addRun=(titulo,linhas=[],tipo="info")=>setLog(l=>[{id:Date.now()+Math.random(),quando:hora(),titulo,linhas,tipo},...l].slice(0,15));
+  const add=(t)=>addRun(t,[],/^⚠️|^❌|^⛔/.test(t)?"aviso":/^✅|^↩|^↺|^✓/.test(t)?"ok":"info");
+  const nomeResp=resp?(colabsResp.find(c=>c.id===resp)||{}).name:"responsável padrão de cada cliente";
   const [ignoradas,setIgnoradas]=React.useState({}); // contaId → quantas imagens foram marcadas para não importar
   const [registro,setRegistro]=React.useState({});   // itens da linha 26 (para achar imagens cujo post foi excluído)
   const postsRef=React.useRef(ig.posts);postsRef.current=ig.posts;
@@ -10680,14 +10688,14 @@ function IgImportarPasta({ig,atualizar,toast,userName,collaborators}){
   const executar=async(conta,lista,modo)=>{
     setBusy(conta.id);setProg("Lendo a pasta…");
     try{
-      const r=await impImportarConta(conta,lista,{modo,atualizar,quem:quemImp,aoAvancar:(i,n,nome)=>setProg("Enviando "+i+" de "+n+": "+nome)});
-      if(modo==="base")add("✓ "+conta.nome+": "+r.ignorados+" imagem(ns) que já estavam na pasta NÃO foram importadas (para trazê-las, use ↺ ao lado da conta).");
-      else if(!r.importados&&!r.atualizados)add("• "+conta.nome+": nenhuma imagem nova"+(r.jaVistas?" ("+r.jaVistas+" já tinham sido importadas antes"+(orfas[conta.id]?" — se o post foi excluído, use ↺ Reimportar":"")+")":"")+".");
-      else add((r.importados?"✅ ":"• ")+conta.nome+": "+r.importados+" importada(s)"+(r.atualizados?", "+r.atualizados+" post(s) completado(s) pela planilha":"")+(r.importados?" — com data vão para Aprovação; sem data ficam em Produção.":"."));
+      const r=await impImportarConta(conta,lista,{modo,atualizar,quem:quemImp,resp,aoAvancar:(i,n,nome)=>setProg("Enviando "+i+" de "+n+": "+nome)});
+      const linhas=r.avisos.map(a=>"⚠️ "+a);
+      if(modo==="base")addRun("✓ "+conta.nome+": "+r.ignorados+" imagem(ns) que já estavam na pasta não foram importadas",["Para trazê-las, use ↺ em Ferramentas."],"info");
+      else if(!r.importados&&!r.atualizados)addRun("Nada novo em "+conta.nome,[...(r.jaVistas?[r.jaVistas+" imagem(ns) já tinham sido importadas antes"+(orfas[conta.id]?" — se o post foi excluído, use ↺ Reimportar.":".")]:[]),...linhas],"nada");
+      else addRun("✅ "+conta.nome+": "+r.importados+" imagem(ns) importada(s)",[...(r.atualizados?[r.atualizados+" post(s) completado(s) pela planilha"]:[]),"Criado por "+quemNome+" · responsável: "+nomeResp,...linhas],"ok");
       carregarIgnoradas();
-      r.avisos.forEach(a=>add("⚠️ "+conta.nome+": "+a));
       if(r.importados)toast("📁 "+r.importados+" post(s) de "+conta.nome+" em Aguardando aprovação.","ok",6000);
-    }catch(e){add("❌ "+conta.nome+": "+((e&&e.message)||e));}
+    }catch(e){addRun("❌ "+conta.nome+": "+((e&&e.message)||e),[],"aviso");}
     setBusy("");setProg("");
   };
   // decide se é a 1ª vez desta conta (nada no registro) → pergunta o que fazer com o que já está na pasta
@@ -10749,13 +10757,13 @@ function IgImportarPasta({ig,atualizar,toast,userName,collaborators}){
   const geralRodar=async(lista,desde,dia="")=>{
     setBusy("__geral__");setProg("Lendo as planilhas…");
     try{
-      const r=await impImportarGeral(lista,contas,{atualizar,quem:quemImp,desde,soData:dia,aoAvancar:(t)=>setProg("Enviando "+t)});
+      const r=await impImportarGeral(lista,contas,{atualizar,quem:quemImp,resp,desde,soData:dia,aoAvancar:(t)=>setProg("Enviando "+t)});
       const comNovidade=r.porConta.filter(x=>x.importados||x.atualizados);
-      if(!comNovidade.length)add("• Pasta geral: nenhuma imagem nova"+(dia?" no dia "+dia.split("-").reverse().join("/"):desde?" (de "+desde.split("-").reverse().join("/")+" em diante)":"")+".");
       const vistas=r.porConta.reduce((a,x)=>a+(x.jaVistas||0),0);
-      if(!comNovidade.length&&vistas)add("   ("+vistas+" imagem(ns) já tinham sido importadas antes.)");
-      comNovidade.forEach(x=>add((x.importados?"✅ ":"• ")+x.conta.nome+": "+x.importados+" importada(s)"+(x.atualizados?", "+x.atualizados+" post(s) completado(s) pela planilha":"")+"."));
-      r.avisos.forEach(a=>add("⚠️ "+a));
+      const alvo=dia?"dia "+dia.split("-").reverse().join("/"):"pasta geral";
+      const avisos=r.avisos.map(a=>"⚠️ "+a);
+      if(!comNovidade.length)addRun("Nada novo — "+alvo,[...(vistas?[vistas+" imagem(ns) desta pasta já tinham sido importadas antes (não duplica)."]:["Nenhuma imagem encontrada"+(desde&&!dia?" de "+desde.split("-").reverse().join("/")+" em diante":"")+"."]),...avisos],"nada");
+      else addRun("✅ "+r.importados+" imagem(ns) importada(s) — "+alvo,[...comNovidade.map(x=>x.conta.nome+": "+x.importados+(x.atualizados?" · "+x.atualizados+" completado(s) pela planilha":"")),"Criado por "+quemNome+" · responsável: "+nomeResp,...avisos],"ok");
       if(r.importados)toast("📁 "+r.importados+" imagem(ns) importada(s) da pasta geral — em Aguardando aprovação.","ok",7000);
       carregarIgnoradas();
     }catch(e){add("❌ Pasta geral: "+((e&&e.message)||e));}
@@ -10799,12 +10807,14 @@ function IgImportarPasta({ig,atualizar,toast,userName,collaborators}){
     <Modal open={open} onClose={()=>!busy&&!primeira&&!primeiraGeral&&setOpen(false)} title="📁 Importar da pasta" width={640} fecharFora={!busy&&!primeira&&!primeiraGeral}>
       <div style={{fontSize:12.5,color:"var(--text2)",lineHeight:1.55,display:"flex",flexDirection:"column",gap:12}}>
         {/* topo: quem está importando + modelo de planilha */}
-        <div style={{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap",background:"var(--bg3)",borderRadius:12,padding:"8px 12px"}}>
-          <span style={{fontWeight:800,color:"var(--text2)"}}>👤 Quem está importando</span>
-          <select value={quemNome} disabled={!!busy} onChange={e=>setQuem(e.target.value)} title="Aparece como “criado por” no post e no checklist do Kanban" style={{border:"1px solid var(--border2)",borderRadius:8,padding:"4px 8px",fontSize:12.5,fontWeight:700,fontFamily:"inherit",background:"var(--bg2)",color:"var(--text)",minWidth:170}}>
+        <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(190px,1fr))",gap:"8px 12px",alignItems:"end",background:"var(--bg3)",borderRadius:12,padding:"10px 12px"}}>
+          <label style={{display:"flex",flexDirection:"column",gap:3}}><span style={{fontSize:11,fontWeight:800,color:"var(--text3)",textTransform:"uppercase",letterSpacing:.3}}>👤 Quem importa</span><select value={quemNome} disabled={!!busy} onChange={e=>setQuem(e.target.value)} title="Aparece como “criado por” no post e no checklist do Kanban" style={{border:"1px solid var(--border2)",borderRadius:8,padding:"4px 8px",fontSize:12.5,fontWeight:700,fontFamily:"inherit",background:"var(--bg2)",color:"var(--text)",width:"100%"}}>
             {nomesColab.map(n=><option key={n} value={n}>{n}</option>)}
-          </select>
-          <a href="/modelos/modelo-legendas-onedrive.xlsx" download style={{marginLeft:"auto",color:"#15803d",fontWeight:800,fontSize:12,textDecoration:"none"}}>⬇ Modelo de planilha</a>
+          </select></label>
+          <label style={{display:"flex",flexDirection:"column",gap:3}}><span style={{fontSize:11,fontWeight:800,color:"var(--text3)",textTransform:"uppercase",letterSpacing:.3}}>🎯 Responsável pelos posts</span><select value={resp} disabled={!!busy} onChange={e=>setResp(e.target.value)} title="Quem cuida dos posts importados (aparece no cartão e recebe o aviso no sino)" style={{border:"1px solid var(--border2)",borderRadius:8,padding:"4px 8px",fontSize:12.5,fontWeight:700,fontFamily:"inherit",background:"var(--bg2)",color:"var(--text)",width:"100%"}}>
+            <option value="">Padrão de cada cliente</option>{colabsResp.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}
+          </select></label>
+          <a href="/modelos/modelo-legendas-onedrive.xlsx" download style={{justifySelf:"end",color:"#15803d",fontWeight:800,fontSize:12,textDecoration:"none",paddingBottom:6}}>⬇ Modelo de planilha</a>
         </div>
         {!temApi&&<div style={{color:"#92400e",background:"#fef3c7",borderRadius:9,padding:"6px 10px"}}>Este navegador não lembra a pasta: você escolhe a pasta a cada importação. No <b>Chrome</b> ou no <b>Edge</b> do computador ela fica lembrada.</div>}
         {busy&&<div style={{display:"flex",gap:8,alignItems:"center",background:"#eef2ff",color:"#3730a3",border:"1px solid #c7d2fe",borderRadius:10,padding:"8px 12px",fontWeight:700}}>
@@ -10914,10 +10924,20 @@ function IgImportarPasta({ig,atualizar,toast,userName,collaborators}){
           </details>
         </>}
         {/* resultado */}
-        {log.length>0&&<div style={{border:"1px solid var(--border)",borderRadius:12,overflow:"hidden"}}>
-          <div style={{display:"flex",alignItems:"center",padding:"6px 12px",background:"var(--bg3)",fontWeight:800,fontSize:12,color:"var(--text2)"}}>Resultado<button onClick={()=>setLog([])} style={{marginLeft:"auto",border:"none",background:"transparent",cursor:"pointer",color:"var(--text4)",fontSize:11.5,fontWeight:700,fontFamily:"inherit"}}>Limpar</button></div>
-          <div style={{maxHeight:170,overflowY:"auto",padding:"6px 12px",fontSize:12,display:"flex",flexDirection:"column",gap:3}}>{log.map((t,i)=><div key={i} style={{color:/^⚠️|^❌|^⛔/.test(t)?"#9a3412":/^✅/.test(t)?"#166534":"var(--text2)"}}>{t}</div>)}</div>
-        </div>}
+        {log.length>0&&(()=>{const u=log[0];const cor={ok:["#f0fdf4","#86efac","#166534"],nada:["#f8fafc","#cbd5e1","#334155"],aviso:["#fff7ed","#fdba74","#9a3412"],info:["#eff6ff","#93c5fd","#1e3a8a"]}[u.tipo]||["#f8fafc","#cbd5e1","#334155"];
+          return(<div style={{display:"flex",flexDirection:"column",gap:6}}>
+            <div data-ultimo-resultado style={{border:"1.5px solid "+cor[1],background:cor[0],borderRadius:12,padding:"10px 14px"}}>
+              <div style={{display:"flex",gap:8,alignItems:"baseline"}}>
+                <b style={{color:cor[2],fontSize:13.5}}>{u.titulo}</b>
+                <span style={{marginLeft:"auto",fontSize:11,color:"var(--text4)",whiteSpace:"nowrap"}}>🕒 {u.quando}</span>
+              </div>
+              {u.linhas.length>0&&<div style={{marginTop:4,display:"flex",flexDirection:"column",gap:2,fontSize:12,color:"var(--text2)"}}>{u.linhas.map((t,i)=><div key={i} style={{color:/^⚠️/.test(t)?"#9a3412":undefined}}>{t}</div>)}</div>}
+            </div>
+            {log.length>1&&<details style={{fontSize:11.5,color:"var(--text3)"}}>
+              <summary style={{cursor:"pointer",fontWeight:700}}>Anteriores ({log.length-1}) <button onClick={(e)=>{e.preventDefault();setLog([]);}} style={{marginLeft:8,border:"none",background:"transparent",cursor:"pointer",color:"var(--text4)",fontSize:11,fontWeight:700,fontFamily:"inherit"}}>Limpar</button></summary>
+              <div style={{maxHeight:140,overflowY:"auto",display:"flex",flexDirection:"column",gap:3,marginTop:4}}>{log.slice(1).map(r=><div key={r.id}>🕒 {r.quando} · {r.titulo}{r.linhas.length?" — "+r.linhas.filter(t=>!/^Criado por/.test(t)).join(" · "):""}</div>)}</div>
+            </details>}
+          </div>);})()}
       </div>
     </Modal>
   </>);
@@ -14997,7 +15017,7 @@ function App(){
           })}
         </nav>
         <div className="sb-bottom" style={{padding:"10px 10px 14px",borderTop:"1px solid rgba(255,255,255,.06)"}}>
-          {!sideCol&&<div title="Versão do sistema publicada — confira se todos estão na mesma" style={{fontSize:9.5,color:"rgba(255,255,255,.35)",textAlign:"center",marginBottom:6}}>{window.__MDTEC_VERSAO||"v.00.1.5.0"}</div>}
+          {!sideCol&&<div title="Versão do sistema publicada — confira se todos estão na mesma" style={{fontSize:9.5,color:"rgba(255,255,255,.35)",textAlign:"center",marginBottom:6}}>{window.__MDTEC_VERSAO||"v.00.1.5.1"}</div>}
           {/* Usuário logado */}
           {!sideCol&&(
             <div style={{display:"flex",alignItems:"center",gap:8,padding:"8px 10px",borderRadius:9,background:"rgba(255,255,255,.04)",marginBottom:8}}>

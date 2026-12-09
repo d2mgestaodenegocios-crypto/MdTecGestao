@@ -10410,7 +10410,7 @@ function impAplicar(posts,conta,g,leg,quem){
   // regra do fluxo: só vai para aprovação com data; sem data fica em Produção (sobe sozinho quando a data chegar)
   return[...posts,igComQuando({id:g.postId,contaId:conta.id,tipo,status:data?"aprovacao":"producao",data,hora,legenda,hashtags,primeiroComentario:"",responsavelId:conta.respPadrao||"",
     midias:g.midias,ajustes:[],notas:"Importado da pasta ("+g.nomeGrupo+").",criadoPor:quem||"📁 Importação",criadoEm:agora,editadoPor:quem||"",editadoEm:agora,
-    origem:"pasta",importAvisado:false,od:{grupo:g.chave,nomeGrupo:g.nomeGrupo,itens:g.midias.map(m=>m.odId),legendaAuto:legenda,hashtagsAuto:hashtags,semLegenda:!leg?.legenda}})];
+    origem:"pasta",importAvisado:false,od:{grupo:g.chave,nomeGrupo:g.nomeGrupo,...(g.escopo?{escopo:g.escopo}:{}),itens:g.midias.map(m=>m.odId),legendaAuto:legenda,hashtagsAuto:hashtags,semLegenda:!leg?.legenda}})];
 }
 // Legenda/data que chegaram depois na planilha. Só mexe em post importado ainda em Produção/Aprovação:
 // a legenda só se ninguém editou o texto; a data só se o post ainda está sem data — e aí ele sobe para Aprovação.
@@ -10419,7 +10419,8 @@ function impLegendasTardias(posts,conta,mapa){
   const novos=posts.map(p=>{
     if(!["pasta","onedrive"].includes(p.origem)||p.contaId!==conta.id||!["producao","aprovacao"].includes(p.status)||!p.od)return p;
     const nomes=[p.od.nomeGrupo,...(p.od.itens||[]).map(k=>String(k).split("|").slice(-2,-1)[0]||"").map(c=>c.split("/").pop())].filter(Boolean);
-    const leg=nomes.map(nm=>mapa.get(impChave(nm))).find(Boolean);
+    const mp=typeof mapa==="function"?mapa(p):mapa;if(!mp)return p;
+    const leg=nomes.map(nm=>mp.get(impChave(nm))).find(Boolean);
     if(!leg)return p;
     const novaLeg=leg.legenda&&p.legenda===p.od.legendaAuto?impComRodape(leg.legenda,conta.rodape||""):null;
     const legOk=novaLeg!=null&&novaLeg!==p.legenda;const dOk=!p.data&&!!leg.data;
@@ -10433,11 +10434,11 @@ function impLegendasTardias(posts,conta,mapa){
 }
 // Lista a pasta (até 3 níveis): [{caminho, nome, pai, arquivo}]. pai = subpasta relativa ("" = pasta principal)
 // raiz = nome da pasta escolhida: entra na identificação, para pastas diferentes com subpastas de mesmo nome não se misturarem
-async function impListarHandle(dir,pai="",nivel=0,out=[],raiz=dir.name){
+async function impListarHandle(dir,pai="",nivel=0,out=[],raiz=dir.name,max=3,podar=null){
   for await(const [nome,h] of dir.entries()){
     if(impOculto(nome))continue;
     const caminho=pai?pai+"/"+nome:nome;
-    if(h.kind==="directory"){if(nivel<3)await impListarHandle(h,caminho,nivel+1,out,raiz);}
+    if(h.kind==="directory"){if(nivel<max&&!(podar&&podar(caminho)))await impListarHandle(h,caminho,nivel+1,out,raiz,max,podar);}
     else out.push({caminho,nome,pai,raiz,arquivo:await h.getFile()});
   }
   return out;
@@ -10451,7 +10452,8 @@ function impPastasDeOutros(lista,conta,contas){
 }
 
 // Importa uma conta. modo: "novas" | "base" (só marca as que já estão como conhecidas)
-async function impImportarConta(conta,lista,{modo="novas",atualizar,quem,aoAvancar}){
+// mapaDe(item)/mapaTardio(post): legendas por item (pasta geral); sem eles, lê as planilhas da pasta do cliente
+async function impImportarConta(conta,lista,{modo="novas",atualizar,quem,aoAvancar,mapaDe=null,mapaTardio=null}){
   const res={importados:0,atualizados:0,ignorados:0,avisos:[]};
   const midiasDaPasta=lista.filter(x=>IMP_IMG.test(x.nome)||IMP_VID.test(x.nome)).sort((a,b)=>a.caminho.localeCompare(b.caminho,"pt-BR",{numeric:true}));
   const chave=(x)=>conta.id+"|"+(x.raiz?x.raiz+"/":"")+x.caminho+"|"+x.arquivo.size;
@@ -10466,20 +10468,24 @@ async function impImportarConta(conta,lista,{modo="novas",atualizar,quem,aoAvanc
   if(modo==="base"){res.ignorados=minhas.length;return res;}
   // 2) legendas atuais: planilhas da pasta principal + .txt
   const linhas=[],textos=[];
+  if(!mapaDe){
   for(const x of lista.filter(x=>!x.pai&&/\.xlsx$/i.test(x.nome)&&!impOculto(x.nome))){
     if(x.arquivo.size>5*1024*1024){res.avisos.push("A planilha “"+x.nome+"” passa de 5 MB e foi ignorada.");continue;}
     try{linhas.push(...await impLerPlanilha(await x.arquivo.arrayBuffer()));}catch(e){res.avisos.push("Não consegui ler a planilha “"+x.nome+"” (está aberta ou corrompida?).");}
   }
   for(const x of lista.filter(x=>/\.txt$/i.test(x.nome)&&x.arquivo.size<=64*1024)){try{textos.push({nome:x.nome,texto:await impLerTexto(x.arquivo)});}catch(e){}}
-  const mapa=impMapa(linhas,textos);
+  }
+  const mapa=mapaDe?null:impMapa(linhas,textos);
   // 3) envia as mídias (mesma conversão do envio manual: JPEG até 1440 px) e agrupa por subpasta
   const grupos=new Map(),falhas=[];
   for(const [i,x] of minhas.entries()){
     aoAvancar&&aoAvancar(i+1,minhas.length,x.nome);
     try{
       const m=await igEnviarMidia(x.arquivo);m.odId=chave(x);
-      const ehSub=!!x.pai,ch=ehSub?"sub:"+conta.id+"|"+(x.raiz?x.raiz+"/":"")+x.pai:"arq:"+chave(x);
-      if(!grupos.has(ch))grupos.set(ch,{chave:ch,ehSub,nomeGrupo:ehSub?x.pai.split("/").pop():x.nome,postId:"imp_"+Date.now().toString(36)+Math.random().toString(36).slice(2,7),midias:[],chaves:[]});
+      const ehSub=x.grupo!==undefined?!!x.grupo:!!x.pai;
+      const ch=x.grupo?x.grupo.chave:ehSub?"sub:"+conta.id+"|"+(x.raiz?x.raiz+"/":"")+x.pai:"arq:"+chave(x);
+      if(!grupos.has(ch))grupos.set(ch,{chave:ch,ehSub,nomeGrupo:x.grupo?x.grupo.nome:ehSub?x.pai.split("/").pop():x.nome,postId:"imp_"+Date.now().toString(36)+Math.random().toString(36).slice(2,7),midias:[],chaves:[],
+        mapa:mapaDe?mapaDe(x):mapa,data:x.dataPasta||"",tipo:x.tipoPasta||"",escopo:x.escopo||""});
       grupos.get(ch).midias.push(m);grupos.get(ch).chaves.push(chave(x));
     }catch(e){
       falhas.push(chave(x));
@@ -10492,9 +10498,12 @@ async function impImportarConta(conta,lista,{modo="novas",atualizar,quem,aoAvanc
   let atualizados=0;
   const ok=await atualizar(d=>{
     const c=(d.contas||[]).find(x=>x.id===conta.id)||conta;let posts=d.posts;
-    for(const g of lista2){const leg=(g.ehSub?mapa.get(impChave(g.nomeGrupo)):null)||mapa.get(impChave(g.midias[0].nome))||mapa.get(impChave(String(g.chaves[0]).split("|")[1].split("/").pop()));
+    for(const g of lista2){const mp=g.mapa||new Map();
+      let leg=(g.ehSub?mp.get(impChave(g.nomeGrupo)):null)||mp.get(impChave(g.midias[0].nome))||mp.get(impChave(String(g.chaves[0]).split("|")[1].split("/").pop()));
+      // data/tipo da estrutura de pastas valem quando a planilha não diz outra coisa
+      if(g.data||g.tipo)leg={legenda:"",hashtags:"",hora:"",...(leg||{}),data:leg?.data||g.data,tipo:leg?.tipo||g.tipo};
       posts=impAplicar(posts,c,{...g,midias:igTrocarThumbs(g.midias)},leg,quem);}
-    const r=impLegendasTardias(posts,c,mapa);atualizados=r.atualizados;
+    const r=impLegendasTardias(posts,c,mapaTardio||mapa);atualizados=r.atualizados;
     return{...d,posts:r.posts};
   },"⚠️ As imagens foram enviadas, mas não consegui criar os posts. Tente importar de novo.");
   // 5) registro final: importadas ganham o post; falhas/erro de gravação liberam a reserva (tentam de novo depois)
@@ -10510,6 +10519,98 @@ async function impImportarConta(conta,lista,{modo="novas",atualizar,quem,aoAvanc
   return res;
 }
 
+// ── Pasta geral POST: POST/AAAA/MM/DD/<Cliente>/<Feed|Stories|Reels|Carrossel>/[subpasta]/arquivo ──
+// A data do post é a da pasta do dia; o cliente é reconhecido pelo nome da pasta (nome, @usuário ou
+// "Nome da pasta" do Kit da marca). Dentro de Feed, cada subpasta é um carrossel.
+const IMP_TIPOS_PASTA={feed:"feed",story:"story",stories:"story",storys:"story",reels:"reels",reel:"reels",video:"reels",videos:"reels",carrossel:"carrossel",carrosseis:"carrossel",carrossels:"carrossel",carousel:"carrossel",carrosel:"carrossel"};
+const impCompacto=(s)=>String(s||"").normalize("NFD").replace(/[̀-ͯ]/g,"").toLowerCase().replace(/[^a-z0-9]/g,"");
+const impDoisDig=(s)=>{const m=String(s||"").match(/^(\d{1,2})(?:$|[\s._-])/);return m?Number(m[1]):null;};
+const impHojeISO=(d=new Date())=>d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0");
+function impAcharConta(nomePasta,contas){
+  const k=impCompacto(nomePasta);if(!k)return{conta:null,ambiguo:null};
+  const alvos=(c)=>[c.pastaNome,c.nome,c.usuario].filter(Boolean).map(impCompacto).filter(Boolean);
+  let ach=contas.filter(c=>alvos(c).includes(k));
+  if(!ach.length&&k.length>=5)ach=contas.filter(c=>alvos(c).some(a=>a.length>=5&&(a.startsWith(k)||k.startsWith(a))));
+  return ach.length===1?{conta:ach[0],ambiguo:null}:{conta:null,ambiguo:ach.length>1?ach:null};
+}
+// {data, cliente (null = arquivo solto na pasta do dia), resto: pastas depois do cliente, base: caminho até o cliente}
+function impLerCaminhoGeral(x){
+  const seg=[x.raiz||"",...String(x.caminho).split("/")];seg.pop();
+  for(let i=0;i+2<seg.length;i++){
+    if(!/^20\d\d$/.test(seg[i]))continue;
+    const a=Number(seg[i]),m=impDoisDig(seg[i+1]),d=impDoisDig(seg[i+2]);if(!m||!d)continue;
+    const dt=new Date(a,m-1,d);if(dt.getMonth()!==m-1||dt.getDate()!==d)continue;
+    return{data:a+"-"+String(m).padStart(2,"0")+"-"+String(d).padStart(2,"0"),cliente:seg[i+3]||null,resto:seg.slice(i+4),base:seg.slice(0,i+4).join("/")};
+  }
+  return null;
+}
+// tipo do post e grupo (carrossel) pela pasta
+function impClassificar(info,x,contaId){
+  const r=info.resto,video=IMP_VID.test(x.nome);
+  if(!r.length)return{tipo:"",grupo:null}; // solto na pasta do cliente: decide pelo formato (9:16 = story)
+  const t=IMP_TIPOS_PASTA[impCompacto(r[0])]||"";
+  const sub=(n)=>({chave:"sub:"+contaId+"|"+info.base+"/"+r.slice(0,n).join("/"),ehSub:true,nome:r[n-1]});
+  if(t==="story")return{tipo:"story",grupo:null};
+  if(t==="reels")return{tipo:video?"reels":"",grupo:null};
+  if(t==="carrossel")return{tipo:"carrossel",grupo:sub(Math.min(r.length,2))};
+  if(r.length===1)return{tipo:video?"reels":t==="feed"?"feed":"",grupo:null};
+  return{tipo:"carrossel",grupo:sub(2)}; // subpasta dentro de Feed (ou de outra pasta) = carrossel
+}
+// não entra em anos/meses/dias anteriores a "desde" (a pasta POST pode ter anos de arquivos)
+const impPodarAntes=(raiz,desde)=>desde?(caminho)=>{
+  const s=[raiz||"",...caminho.split("/")];
+  for(let i=0;i<s.length;i++){if(!/^20\d\d$/.test(s[i]))continue;
+    const m=impDoisDig(s[i+1]),d=m?impDoisDig(s[i+2]):null;
+    const pre=s[i]+(m?"-"+String(m).padStart(2,"0")+(d?"-"+String(d).padStart(2,"0"):""):"");
+    return pre<desde.slice(0,pre.length);}
+  return false;}:null;
+// separa a lista da pasta geral por cliente
+function impSepararGeral(lista,contas,desde=""){
+  const porConta=new Map(),semCliente=new Set(),ambiguos=new Set(),planilhasDia=[];let fora=0,nMidias=0;
+  for(const x of lista){
+    if(impOculto(x.nome))continue;
+    const midia=IMP_IMG.test(x.nome)||IMP_VID.test(x.nome);
+    const info=impLerCaminhoGeral(x);
+    if(!info){if(midia)fora++;continue;}
+    if(desde&&info.data<desde)continue;
+    if(!info.cliente){if(/\.xlsx$/i.test(x.nome))planilhasDia.push({data:info.data,x});else if(midia)fora++;continue;}
+    const{conta,ambiguo}=impAcharConta(info.cliente,contas);
+    if(!conta){if(midia)(ambiguo?ambiguos:semCliente).add(info.cliente);continue;}
+    if(!porConta.has(conta.id))porConta.set(conta.id,{conta,itens:[]});
+    const escopo=info.data+"|"+conta.id;
+    if(midia){const c=impClassificar(info,x,conta.id);nMidias++;porConta.get(conta.id).itens.push({...x,grupo:c.grupo,tipoPasta:c.tipo,dataPasta:info.data,escopo});}
+    else if(/\.(xlsx|txt)$/i.test(x.nome))porConta.get(conta.id).itens.push({...x,escopo});
+  }
+  return{porConta,semCliente:[...semCliente],ambiguos:[...ambiguos],planilhasDia,fora,nMidias};
+}
+async function impImportarGeral(lista,contas,{atualizar,quem,aoAvancar,desde=""}){
+  const res={importados:0,atualizados:0,avisos:[],porConta:[]};
+  const sep=impSepararGeral(lista,contas,desde);
+  // legendas: planilha solta na pasta do dia vale para todos os clientes do dia (coluna "Cliente" opcional filtra);
+  // planilha/.txt dentro da pasta do cliente vale só para ele naquele dia e tem prioridade
+  const brutos=new Map();const pegar=(e)=>{if(!brutos.has(e))brutos.set(e,{linhas:[],textos:[]});return brutos.get(e);};
+  const lerXlsx=async(x)=>{if(x.arquivo.size>5*1024*1024){res.avisos.push("A planilha “"+x.caminho+"” passa de 5 MB e foi ignorada.");return[];}
+    try{return await impLerPlanilha(await x.arquivo.arrayBuffer());}catch(e){res.avisos.push("Não consegui ler a planilha “"+x.caminho+"” (está aberta ou corrompida?).");return[];}};
+  for(const{data,x}of sep.planilhasDia){const linhas=await lerXlsx(x);
+    for(const{conta}of sep.porConta.values())pegar(data+"|"+conta.id).linhas.push(...linhas.filter(l=>l.cliente==null||String(l.cliente).trim()===""||impAcharConta(l.cliente,contas).conta?.id===conta.id));}
+  for(const{itens}of sep.porConta.values())for(const x of itens){
+    if(/\.xlsx$/i.test(x.nome))pegar(x.escopo).linhas.push(...await lerXlsx(x));
+    else if(/\.txt$/i.test(x.nome)&&x.arquivo.size<=64*1024){try{pegar(x.escopo).textos.push({nome:x.nome,texto:await impLerTexto(x.arquivo)});}catch(e){}}
+  }
+  const mapas=new Map([...brutos].map(([e,b])=>[e,impMapa(b.linhas,b.textos)]));const vazio=new Map();
+  for(const{conta,itens}of sep.porConta.values()){
+    if(!itens.some(x=>IMP_IMG.test(x.nome)||IMP_VID.test(x.nome)))continue;
+    const r=await impImportarConta(conta,itens,{modo:"novas",atualizar,quem,aoAvancar:(i,n,nome)=>aoAvancar&&aoAvancar(conta.nome+" — "+i+" de "+n+": "+nome),
+      mapaDe:(x)=>mapas.get(x.escopo)||vazio,mapaTardio:(p)=>mapas.get(p.od&&p.od.escopo)||null});
+    res.importados+=r.importados;res.atualizados+=r.atualizados;res.porConta.push({conta,...r});
+    r.avisos.forEach(a=>res.avisos.push(conta.nome+": "+a));
+  }
+  if(sep.semCliente.length)res.avisos.push("Pasta(s) sem cliente correspondente: "+sep.semCliente.slice(0,8).join(", ")+(sep.semCliente.length>8?"…":"")+" — confira o nome ou preencha “Nome da pasta” no Kit da marca do cliente.");
+  if(sep.ambiguos.length)res.avisos.push("Pasta(s) que combinam com mais de um cliente: "+sep.ambiguos.join(", ")+" — preencha “Nome da pasta” no Kit da marca para desempatar.");
+  if(sep.fora)res.avisos.push(sep.fora+" arquivo(s) fora do padrão AAAA/MM/DD/Cliente foram ignorados.");
+  return res;
+}
+
 function IgImportarPasta({ig,atualizar,toast,userName}){
   const [open,setOpen]=React.useState(false);
   const [pastas,setPastas]=React.useState({});      // contaId → nome da pasta lembrada neste navegador
@@ -10517,10 +10618,12 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
   const [prog,setProg]=React.useState("");
   const [primeira,setPrimeira]=React.useState(null); // {conta, lista, n} — 1ª vez: importar as que já estão?
   const [log,setLog]=React.useState([]);
+  const [pastaGeral,setPastaGeral]=React.useState("");     // nome da pasta geral POST lembrada neste navegador
+  const [primeiraGeral,setPrimeiraGeral]=React.useState(null);
   const temApi=typeof window!=="undefined"&&typeof window.showDirectoryPicker==="function";
   const contas=(ig.contas||[]).filter(c=>c.ativa!==false);
   const inputRef=React.useRef(null);const alvoInput=React.useRef(null);
-  React.useEffect(()=>{if(!open)return;(async()=>{const o={};for(const c of contas){const h=await igIdb.get("pasta:"+c.id);if(h&&h.name)o[c.id]=h.name;}setPastas(o);})();},[open]); // eslint-disable-line
+  React.useEffect(()=>{if(!open)return;(async()=>{const o={};for(const c of contas){const h=await igIdb.get("pasta:"+c.id);if(h&&h.name)o[c.id]=h.name;}setPastas(o);const hg=await igIdb.get("pasta:__geral__");setPastaGeral(hg&&hg.name?hg.name:"");})();},[open]); // eslint-disable-line
   const add=(t)=>setLog(l=>[t,...l].slice(0,40));
   const [ignoradas,setIgnoradas]=React.useState({}); // contaId → quantas imagens foram marcadas para não importar
   const carregarIgnoradas=async()=>{try{const{data:row}=await sb.from("app_data").select("payload").eq("id",IMP_ROW_ID).maybeSingle();const o={};
@@ -10595,16 +10698,69 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
     }
     setBusy("");setProg("");
   };
+  // ── pasta geral POST (todos os clientes) ──
+  const quemImp=userName?"📁 "+userName:"📁 Importação";
+  const geralEstado=async()=>{const{data:row}=await sb.from("app_data").select("payload").eq("id",IMP_ROW_ID).maybeSingle();return row?.payload?.geral||null;};
+  // depois da 1ª vez, olha só os últimos 60 dias (e nunca antes do "desde" escolhido)
+  const desdeVarrer=(g)=>{const d=new Date();d.setDate(d.getDate()-60);const lim=impHojeISO(d);return(g.desde||"")>lim?g.desde:lim;};
+  const geralLer=async(h,desde)=>{setProg("Lendo a pasta geral…");return impListarHandle(h,"",0,[],h.name,8,impPodarAntes(h.name,desde));};
+  const geralRodar=async(lista,desde)=>{
+    setBusy("__geral__");setProg("Lendo as planilhas…");
+    try{
+      const r=await impImportarGeral(lista,contas,{atualizar,quem:quemImp,desde,aoAvancar:(t)=>setProg("Enviando "+t)});
+      const comNovidade=r.porConta.filter(x=>x.importados||x.atualizados);
+      if(!comNovidade.length)add("• Pasta geral: nenhuma imagem nova"+(desde?" (de "+desde.split("-").reverse().join("/")+" em diante)":"")+".");
+      comNovidade.forEach(x=>add((x.importados?"✅ ":"• ")+x.conta.nome+": "+x.importados+" importada(s)"+(x.atualizados?", "+x.atualizados+" post(s) completado(s) pela planilha":"")+"."));
+      r.avisos.forEach(a=>add("⚠️ "+a));
+      if(r.importados)toast("📁 "+r.importados+" imagem(ns) importada(s) da pasta geral — em Aguardando aprovação.","ok",7000);
+    }catch(e){add("❌ Pasta geral: "+((e&&e.message)||e));}
+    setBusy("");setProg("");
+  };
+  const geralComecar=async(lista,jaLido)=>{
+    const g=jaLido!==undefined?jaLido:await geralEstado();
+    if(!g){const hoje=impHojeISO();const tudo=impSepararGeral(lista,contas,""),daqui=impSepararGeral(lista,contas,hoje);
+      setPrimeiraGeral({lista,hoje,nTudo:tudo.nMidias,nHoje:daqui.nMidias,clientes:[...tudo.porConta.values()].map(x=>x.conta.nome),semCliente:tudo.semCliente,fora:tudo.fora});return;}
+    await geralRodar(lista,desdeVarrer(g));
+  };
+  const geralDecidir=async(desde)=>{
+    const p=primeiraGeral;setPrimeiraGeral(null);
+    await gravarMesclado(IMP_ROW_ID,(rem)=>({...(rem||{}),itens:(rem&&rem.itens)||{},geral:{desde,em:new Date().toISOString(),por:userName||""}}));
+    await geralRodar(p.lista,desde);
+  };
+  const escolherGeral=async()=>{
+    if(!temApi){alvoInput.current={geral:true};inputRef.current&&inputRef.current.click();return;}
+    let h;try{h=await window.showDirectoryPicker({id:"mdtec-geral",mode:"read"});}catch(e){return;}
+    await igIdb.set("pasta:__geral__",h);setPastaGeral(h.name);
+    setBusy("__geral__");const g=await geralEstado();const lista=await geralLer(h,g?desdeVarrer(g):"");setBusy("");setProg("");
+    await geralComecar(lista,g);
+  };
+  const importarGeral=async()=>{
+    const h=await igIdb.get("pasta:__geral__");if(!h)return;
+    let perm="granted";try{perm=await h.queryPermission({mode:"read"});if(perm!=="granted")perm=await h.requestPermission({mode:"read"});}catch(e){perm="denied";}
+    if(perm!=="granted"){toast("Permita o acesso à pasta para importar (no Chrome, marque “Permitir em todas as visitas”).","warn",8000);return;}
+    setBusy("__geral__");const g=await geralEstado();const lista=await geralLer(h,g?desdeVarrer(g):"");setBusy("");setProg("");
+    await geralComecar(lista,g);
+  };
+  const esquecerGeral=async()=>{await igIdb.del("pasta:__geral__");setPastaGeral("");};
   const esquecer=async(conta)=>{await igIdb.del("pasta:"+conta.id);setPastas(p=>{const o={...p};delete o[conta.id];return o;});};
   const btn=(cor,fundo)=>({border:"1px solid "+cor,background:fundo,color:cor,borderRadius:8,padding:"3px 10px",fontSize:11.5,fontWeight:800,cursor:busy?"default":"pointer",fontFamily:"inherit"});
   return(<>
     <Btn onClick={()=>setOpen(true)} v="ghost" sz="sm">📁 Importar da pasta</Btn>
-    <input ref={inputRef} type="file" webkitdirectory="" directory="" multiple style={{display:"none"}} onChange={async e=>{const a=alvoInput.current;const lista=impListarInput(e.target.files||[]);e.target.value="";if(a&&lista.length){if(a.direto)await executar(a.conta,lista,"novas");else await importar(a.conta,lista);}}}/>
-    <Modal open={open} onClose={()=>!busy&&!primeira&&setOpen(false)} title="📁 Importar da pasta" width={620} fecharFora={!busy&&!primeira}>
+    <input ref={inputRef} type="file" webkitdirectory="" directory="" multiple style={{display:"none"}} onChange={async e=>{const a=alvoInput.current;const lista=impListarInput(e.target.files||[]);e.target.value="";if(a&&lista.length){if(a.geral)await geralComecar(lista);else if(a.direto)await executar(a.conta,lista,"novas");else await importar(a.conta,lista);}}}/>
+    <Modal open={open} onClose={()=>!busy&&!primeira&&!primeiraGeral&&setOpen(false)} title="📁 Importar da pasta" width={640} fecharFora={!busy&&!primeira&&!primeiraGeral}>
       <div style={{fontSize:12.5,color:"var(--text2)",lineHeight:1.55,display:"flex",flexDirection:"column",gap:12}}>
-        <div>Escolha a pasta de cada cliente (a do OneDrive sincronizada no computador). As imagens e vídeos <b>novos</b> viram posts em <b>Aguardando aprovação</b>, com a legenda da planilha (ou do .txt com o mesmo nome) e o rodapé padrão do Kit da Marca. <b>Subpasta = carrossel.</b> Nada é alterado na pasta.</div>
+        <div>Escolha a <b>pasta geral POST</b> (todos os clientes) ou a pasta de cada cliente — a do OneDrive sincronizada no computador. As imagens e vídeos <b>novos</b> viram posts em <b>Aguardando aprovação</b>, com a legenda da planilha (ou do .txt com o mesmo nome) e o rodapé padrão do Kit da Marca. <b>Subpasta = carrossel.</b> Nada é alterado na pasta.</div>
         {!temApi&&<div style={{color:"#92400e",background:"#fef3c7",borderRadius:9,padding:"6px 10px"}}>Este navegador não lembra a pasta: você escolhe a pasta a cada importação. No <b>Chrome</b> ou no <b>Edge</b> do computador ela fica lembrada.</div>}
-        {primeira?<div style={{border:"1.5px solid #7dd3fc",background:"#f0f9ff",borderRadius:12,padding:"12px 14px"}}>
+        {primeiraGeral?<div style={{border:"1.5px solid #a5b4fc",background:"#eef2ff",borderRadius:12,padding:"12px 14px"}}>
+          <div style={{fontWeight:900,color:"#4338ca",marginBottom:6}}>Primeira importação da pasta geral</div>
+          <div>Encontrei <b>{primeiraGeral.nTudo}</b> imagem(ns)/vídeo(s) nas pastas de dia{primeiraGeral.clientes.length?<> de <b>{primeiraGeral.clientes.join(", ")}</b></>:null}. Os dias que já passaram provavelmente já foram postados.</div>
+          {primeiraGeral.semCliente.length>0&&<div style={{color:"#92400e",marginTop:6}}>⚠️ Pastas sem cliente correspondente (serão ignoradas): <b>{primeiraGeral.semCliente.slice(0,8).join(", ")}</b>. Dá para ligar pelo campo “Nome da pasta” no Kit da marca.</div>}
+          <div style={{display:"flex",gap:8,marginTop:10,flexWrap:"wrap"}}>
+            <Btn onClick={()=>geralDecidir(primeiraGeral.hoje)} sz="sm" col="#4f46e5">✅ Só de hoje em diante ({primeiraGeral.nHoje})</Btn>
+            <Btn onClick={()=>{if(window.confirm("Importar TODAS as "+primeiraGeral.nTudo+" imagens, inclusive de dias que já passaram? Cada uma vira um post em aprovação."))geralDecidir("");}} v="ghost" sz="sm">Tudo, inclusive dias passados ({primeiraGeral.nTudo})</Btn>
+            <Btn onClick={()=>setPrimeiraGeral(null)} v="ghost" sz="sm">Cancelar</Btn>
+          </div>
+        </div>:primeira?<div style={{border:"1.5px solid #7dd3fc",background:"#f0f9ff",borderRadius:12,padding:"12px 14px"}}>
           <div style={{fontWeight:900,color:"#0369a1",marginBottom:6}}>Primeira importação de {primeira.conta.nome}</div>
           <div>A pasta já tem <b>{primeira.n}</b> imagem(ns)/vídeo(s). Se elas são posts novos para fazer, escolha <b>Importar</b>. Se são imagens antigas (já postadas), escolha não importar — dá para trazer depois pelo ↺.</div>
           <div style={{display:"flex",gap:8,marginTop:10,flexWrap:"wrap"}}>
@@ -10613,6 +10769,20 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
             <Btn onClick={()=>setPrimeira(null)} v="ghost" sz="sm">Cancelar</Btn>
           </div>
         </div>:<>
+          <div style={{border:"1px solid #c7d2fe",background:"var(--bg3)",borderRadius:12,padding:"10px 12px"}}>
+            <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>
+              <b>🗂️ Pasta geral POST</b><span style={{color:"var(--text3)"}}>{pastaGeral?"📁 "+pastaGeral:"todos os clientes numa pasta só"}</span>
+              <span style={{marginLeft:"auto",display:"flex",gap:6}}>
+                {busy==="__geral__"?<span style={{color:"#4f46e5",fontWeight:700}}>⏳ {prog}</span>:<>
+                  {temApi&&pastaGeral&&<button disabled={!!busy} onClick={importarGeral} style={btn("#4f46e5","#eef2ff")}>⬇ Importar novas</button>}
+                  <button disabled={!!busy} onClick={escolherGeral} style={btn("#0369a1","#e0f2fe")}>{temApi?(pastaGeral?"Trocar pasta":"Escolher pasta POST"):"Escolher pasta POST e importar"}</button>
+                  {temApi&&pastaGeral&&<button disabled={!!busy} onClick={esquecerGeral} title="Esquecer a pasta neste computador" style={btn("#94a3b8","var(--bg2)")}>✕</button>}
+                </>}
+              </span>
+            </div>
+            <div style={{fontSize:11.5,color:"var(--text4)",marginTop:4}}>Estrutura: <b>POST / ano / mês / dia / Cliente / Feed · Stories · Reels</b>. A data do post é a da pasta do dia; <b>subpasta dentro de Feed = carrossel</b>. O cliente é reconhecido pelo nome da pasta (ou pelo “Nome da pasta” do Kit da marca). Planilha na pasta do cliente vale só para ele; na pasta do dia, para todos (coluna “Cliente” opcional).</div>
+          </div>
+          <div style={{fontSize:11.5,color:"var(--text3)",fontWeight:800,marginBottom:-6}}>Ou uma pasta por cliente:</div>
           <div style={{display:"flex",flexDirection:"column"}}>
             {contas.map(c=>(<div key={c.id} style={{display:"flex",gap:8,alignItems:"center",padding:"7px 0",borderTop:"1px solid var(--border)",flexWrap:"wrap"}}>
               <IgAvatar conta={c} size={24}/><b style={{minWidth:120}}>{c.nome}</b>
@@ -11690,7 +11860,8 @@ function IgKitCadastro({c,upd,toast,inp,lbl}){
       </div>
       <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(260px,1fr))",gap:8}}>
         {window.__odInstalado&&<IgPastaOneDrive c={c} upd={upd} toast={toast} inp={inp} lbl={lbl}/>}
-        <div style={window.__odInstalado?undefined:{gridColumn:"1 / -1"}}><span style={lbl}>Rodapé padrão (entra no fim das legendas importadas)</span><textarea value={c.rodape||""} onChange={e=>upd(c.id,"rodape",e.target.value)} rows={3} placeholder="📍 Endereço · WhatsApp (11) 9…" style={{...inp,resize:"vertical",lineHeight:1.45}}/></div>
+        <div><span style={lbl}>Nome da pasta no OneDrive (pasta geral POST)</span><input value={c.pastaNome||""} onChange={e=>upd(c.id,"pastaNome",e.target.value)} placeholder={"Só se for diferente de “"+(c.nome||"nome do cliente")+"”"} style={inp}/><div style={{fontSize:10.5,color:"var(--text4)",marginTop:3}}>Usado para reconhecer o cliente em POST/ano/mês/dia/<b>Cliente</b>.</div></div>
+        <div style={window.__odInstalado?{gridColumn:"1 / -1"}:undefined}><span style={lbl}>Rodapé padrão (entra no fim das legendas importadas)</span><textarea value={c.rodape||""} onChange={e=>upd(c.id,"rodape",e.target.value)} rows={3} placeholder="📍 Endereço · WhatsApp (11) 9…" style={{...inp,resize:"vertical",lineHeight:1.45}}/></div>
       </div>
     </div>}
   </div>);
@@ -14709,7 +14880,7 @@ function App(){
           })}
         </nav>
         <div className="sb-bottom" style={{padding:"10px 10px 14px",borderTop:"1px solid rgba(255,255,255,.06)"}}>
-          {!sideCol&&<div title="Versão do sistema publicada — confira se todos estão na mesma" style={{fontSize:9.5,color:"rgba(255,255,255,.35)",textAlign:"center",marginBottom:6}}>{window.__MDTEC_VERSAO||"versão 147"}</div>}
+          {!sideCol&&<div title="Versão do sistema publicada — confira se todos estão na mesma" style={{fontSize:9.5,color:"rgba(255,255,255,.35)",textAlign:"center",marginBottom:6}}>{window.__MDTEC_VERSAO||"v.00.1.4.7"}</div>}
           {/* Usuário logado */}
           {!sideCol&&(
             <div style={{display:"flex",alignItems:"center",gap:8,padding:"8px 10px",borderRadius:9,background:"rgba(255,255,255,.04)",marginBottom:8}}>

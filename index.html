@@ -10534,14 +10534,24 @@ function impAcharConta(nomePasta,contas){
   if(!ach.length&&k.length>=5)ach=contas.filter(c=>alvos(c).some(a=>a.length>=5&&(a.startsWith(k)||k.startsWith(a))));
   return ach.length===1?{conta:ach[0],ambiguo:null}:{conta:null,ambiguo:ach.length>1?ach:null};
 }
+// pasta do dia com a data inteira: 09-12-2026, 09.12.2026, 09_12_2026, 2026-12-09 (dia antes do mês, padrão BR)
+function impDataPasta(nome){
+  const t=String(nome||"").trim();let m=t.match(/^(\d{1,2})[-._ ](\d{1,2})[-._ ](20\d\d)(?:$|\s)/),a,me,d;
+  if(m){d=+m[1];me=+m[2];a=+m[3];}else if((m=t.match(/^(20\d\d)[-._ ](\d{1,2})[-._ ](\d{1,2})(?:$|\s)/))){a=+m[1];me=+m[2];d=+m[3];}else return "";
+  const dt=new Date(a,me-1,d);if(dt.getMonth()!==me-1||dt.getDate()!==d)return "";
+  return a+"-"+String(me).padStart(2,"0")+"-"+String(d).padStart(2,"0");
+}
 // {data, cliente (null = arquivo solto na pasta do dia), resto: pastas depois do cliente, base: caminho até o cliente}
 function impLerCaminhoGeral(x){
   const seg=[x.raiz||"",...String(x.caminho).split("/")];seg.pop();
+  for(let i=0;i<seg.length;i++){const data=impDataPasta(seg[i]);
+    if(data)return{data,cliente:seg[i+1]||null,resto:seg.slice(i+2),base:"geral/"+data+"/"+impCompacto(seg[i+1]||"")};}
   for(let i=0;i+2<seg.length;i++){
     if(!/^20\d\d$/.test(seg[i]))continue;
     const a=Number(seg[i]),m=impDoisDig(seg[i+1]),d=impDoisDig(seg[i+2]);if(!m||!d)continue;
     const dt=new Date(a,m-1,d);if(dt.getMonth()!==m-1||dt.getDate()!==d)continue;
-    return{data:a+"-"+String(m).padStart(2,"0")+"-"+String(d).padStart(2,"0"),cliente:seg[i+3]||null,resto:seg.slice(i+4),base:seg.slice(0,i+4).join("/")};
+    const data=a+"-"+String(m).padStart(2,"0")+"-"+String(d).padStart(2,"0");
+    return{data,cliente:seg[i+3]||null,resto:seg.slice(i+4),base:"geral/"+data+"/"+impCompacto(seg[i+3]||"")};
   }
   return null;
 }
@@ -10560,7 +10570,7 @@ function impClassificar(info,x,contaId){
 // não entra em anos/meses/dias anteriores a "desde" (a pasta POST pode ter anos de arquivos)
 const impPodarAntes=(raiz,desde)=>desde?(caminho)=>{
   const s=[raiz||"",...caminho.split("/")];
-  for(let i=0;i<s.length;i++){if(!/^20\d\d$/.test(s[i]))continue;
+  for(let i=0;i<s.length;i++){const dp=impDataPasta(s[i]);if(dp)return dp<desde;if(!/^20\d\d$/.test(s[i]))continue;
     const m=impDoisDig(s[i+1]),d=m?impDoisDig(s[i+2]):null;
     const pre=s[i]+(m?"-"+String(m).padStart(2,"0")+(d?"-"+String(d).padStart(2,"0"):""):"");
     return pre<desde.slice(0,pre.length);}
@@ -10579,7 +10589,7 @@ function impSepararGeral(lista,contas,desde=""){
     if(!conta){if(midia)(ambiguo?ambiguos:semCliente).add(info.cliente);continue;}
     if(!porConta.has(conta.id))porConta.set(conta.id,{conta,itens:[]});
     const escopo=info.data+"|"+conta.id;
-    if(midia){const c=impClassificar(info,x,conta.id);nMidias++;porConta.get(conta.id).itens.push({...x,grupo:c.grupo,tipoPasta:c.tipo,dataPasta:info.data,escopo});}
+    if(midia){const c=impClassificar(info,x,conta.id);nMidias++;porConta.get(conta.id).itens.push({...x,raiz:"",caminho:info.base+"/"+[...info.resto,x.nome].join("/"),grupo:c.grupo,tipoPasta:c.tipo,dataPasta:info.data,escopo});}
     else if(/\.(xlsx|txt)$/i.test(x.nome))porConta.get(conta.id).itens.push({...x,escopo});
   }
   return{porConta,semCliente:[...semCliente],ambiguos:[...ambiguos],planilhasDia,fora,nMidias};
@@ -10777,9 +10787,9 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
         {primeiraGeral?<div style={{border:"1.5px solid #a5b4fc",background:"#eef2ff",borderRadius:12,padding:"12px 14px"}}>
           <div style={{fontWeight:900,color:"#4338ca",marginBottom:6}}>Primeira importação da pasta geral</div>
           {primeiraGeral.nTudo===0?<div style={{color:"#9a3412",background:"#fff7ed",borderRadius:9,padding:"8px 10px"}}>
-            ⚠️ Não encontrei imagens na estrutura <b>ano / mês / dia / Cliente</b> nos últimos 60 dias{primeiraGeral.raiz?<> dentro da pasta “<b>{primeiraGeral.raiz}</b>”</>:null}.
+            ⚠️ Não encontrei imagens na estrutura <b>data / Cliente</b> (ex.: 09-12-2026/Li7erae ou 2026/12/09/Li7erae) nos últimos 60 dias{primeiraGeral.raiz?<> dentro da pasta “<b>{primeiraGeral.raiz}</b>”</>:null}.
             {primeiraGeral.nArq>0&&primeiraGeral.fora>0?<> A pasta tem {primeiraGeral.nArq} imagem(ns), mas sem o ano e o mês no caminho.</>:null}
-            {" "}Escolha a pasta <b>POST</b> — a que contém as pastas dos anos (2026, 2027…) — em <b>Trocar pasta</b>.{/^\d{1,2}(\D|$)/.test(primeiraGeral.raiz)?<> A pasta “{primeiraGeral.raiz}” parece ser a de um mês ou dia.</>:null}
+            {" "}Escolha a pasta <b>POST</b> — a que contém as pastas das datas ou dos anos — em <b>Trocar pasta</b>.{/^\d{1,2}(\D|$)/.test(primeiraGeral.raiz)&&!impDataPasta(primeiraGeral.raiz)?<> A pasta “{primeiraGeral.raiz}” parece ser a de um mês ou dia.</>:null}
           </div>:<div>Encontrei <b>{primeiraGeral.nTudo}</b> imagem(ns)/vídeo(s) nas pastas de dia dos últimos 60 dias{primeiraGeral.clientes.length?<> de <b>{primeiraGeral.clientes.join(", ")}</b></>:null}. Os dias que já passaram provavelmente já foram postados.</div>}
           {primeiraGeral.semCliente.length>0&&<div style={{color:"#92400e",marginTop:6}}>⚠️ Pastas sem cliente correspondente (serão ignoradas): <b>{primeiraGeral.semCliente.slice(0,8).join(", ")}</b>. Dá para ligar pelo campo “Nome da pasta” no Kit da marca.</div>}
           <div style={{display:"flex",gap:8,marginTop:10,flexWrap:"wrap"}}>
@@ -10808,7 +10818,7 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
                 </>}
               </span>
             </div>
-            <div style={{fontSize:11.5,color:"var(--text4)",marginTop:4}}>Estrutura: <b>POST / ano / mês / dia / Cliente / Feed · Stories · Reels</b>. A data do post é a da pasta do dia; <b>subpasta dentro de Feed = carrossel</b>. O cliente é reconhecido pelo nome da pasta (ou pelo “Nome da pasta” do Kit da marca). Planilha na pasta do cliente vale só para ele; na pasta do dia, para todos (coluna “Cliente” opcional).</div>
+            <div style={{fontSize:11.5,color:"var(--text4)",marginTop:4}}>Estrutura: <b>POST / 09-12-2026 / Cliente / Feed · Stories · Reels</b> (ou POST / ano / mês / dia / Cliente). A data do post é a da pasta do dia; <b>subpasta dentro de Feed = carrossel</b>. O cliente é reconhecido pelo nome da pasta (ou pelo “Nome da pasta” do Kit da marca). Planilha na pasta do cliente vale só para ele; na pasta do dia, para todos (coluna “Cliente” opcional).</div>
           </div>
           <div style={{fontSize:11.5,color:"var(--text3)",fontWeight:800,marginBottom:-6}}>Ou uma pasta por cliente:</div>
           <div style={{display:"flex",flexDirection:"column"}}>

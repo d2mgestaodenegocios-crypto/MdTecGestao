@@ -10623,8 +10623,14 @@ async function impImportarGeral(lista,contas,{atualizar,quem,aoAvancar,desde="",
   return res;
 }
 
-function IgImportarPasta({ig,atualizar,toast,userName}){
+function IgImportarPasta({ig,atualizar,toast,userName,collaborators}){
   const [open,setOpen]=React.useState(false);
+  // quem está importando (vai para "criado por" do post e para o checklist do Kanban); lembrado neste navegador
+  const [quem,setQuemSt]=React.useState(()=>{try{return localStorage.getItem("mdtec-imp-quem")||"";}catch(e){return"";}});
+  const setQuem=(v)=>{setQuemSt(v);try{localStorage.setItem("mdtec-imp-quem",v);}catch(e){}};
+  const nomesColab=[...new Set([...(collaborators||[]).filter(c=>c&&c.name&&c.active!==false&&c.ativo!==false).map(c=>c.name),...(userName?[userName]:[])])].sort((a,b)=>a.localeCompare(b,"pt-BR"));
+  const quemNome=(quem&&nomesColab.includes(quem))?quem:(userName||"");
+  const quemImp=quemNome?"📁 "+quemNome:"📁 Importação";
   const [pastas,setPastas]=React.useState({});      // contaId → nome da pasta lembrada neste navegador
   const [busy,setBusy]=React.useState("");          // contaId em andamento
   const [prog,setProg]=React.useState("");
@@ -10674,7 +10680,7 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
   const executar=async(conta,lista,modo)=>{
     setBusy(conta.id);setProg("Lendo a pasta…");
     try{
-      const r=await impImportarConta(conta,lista,{modo,atualizar,quem:userName?"📁 "+userName:"📁 Importação",aoAvancar:(i,n,nome)=>setProg("Enviando "+i+" de "+n+": "+nome)});
+      const r=await impImportarConta(conta,lista,{modo,atualizar,quem:quemImp,aoAvancar:(i,n,nome)=>setProg("Enviando "+i+" de "+n+": "+nome)});
       if(modo==="base")add("✓ "+conta.nome+": "+r.ignorados+" imagem(ns) que já estavam na pasta NÃO foram importadas (para trazê-las, use ↺ ao lado da conta).");
       else if(!r.importados&&!r.atualizados)add("• "+conta.nome+": nenhuma imagem nova"+(r.jaVistas?" ("+r.jaVistas+" já tinham sido importadas antes"+(orfas[conta.id]?" — se o post foi excluído, use ↺ Reimportar":"")+")":"")+".");
       else add((r.importados?"✅ ":"• ")+conta.nome+": "+r.importados+" importada(s)"+(r.atualizados?", "+r.atualizados+" post(s) completado(s) pela planilha":"")+(r.importados?" — com data vão para Aprovação; sem data ficam em Produção.":"."));
@@ -10735,7 +10741,6 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
     setBusy("");setProg("");
   };
   // ── pasta geral POST (todos os clientes) ──
-  const quemImp=userName?"📁 "+userName:"📁 Importação";
   const geralEstado=async()=>{const{data:row}=await sb.from("app_data").select("payload").eq("id",IMP_ROW_ID).maybeSingle();return row?.payload?.geral||null;};
   // depois da 1ª vez, olha só os últimos 60 dias (e nunca antes do "desde" escolhido)
   const desdeVarrer=(g)=>{const d=new Date();d.setDate(d.getDate()-60);const lim=impHojeISO(d);return(g.desde||"")>lim?g.desde:lim;};
@@ -10793,8 +10798,20 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
     <input ref={inputRef} type="file" webkitdirectory="" directory="" multiple style={{display:"none"}} onChange={async e=>{const a=alvoInput.current;const lista=impListarInput(e.target.files||[]);e.target.value="";if(a&&lista.length){if(a.geral)await geralComecar(lista);else if(a.direto)await executar(a.conta,lista,"novas");else await importar(a.conta,lista);}}}/>
     <Modal open={open} onClose={()=>!busy&&!primeira&&!primeiraGeral&&setOpen(false)} title="📁 Importar da pasta" width={640} fecharFora={!busy&&!primeira&&!primeiraGeral}>
       <div style={{fontSize:12.5,color:"var(--text2)",lineHeight:1.55,display:"flex",flexDirection:"column",gap:12}}>
-        <div>Escolha a <b>pasta geral POST</b> (todos os clientes) ou a pasta de cada cliente — a do OneDrive sincronizada no computador. As imagens e vídeos <b>novos</b> viram posts em <b>Aguardando aprovação</b>, com a legenda da planilha (ou do .txt com o mesmo nome) e o rodapé padrão do Kit da Marca. <b>Subpasta = carrossel.</b> Nada é alterado na pasta.</div>
+        {/* topo: quem está importando + modelo de planilha */}
+        <div style={{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap",background:"var(--bg3)",borderRadius:12,padding:"8px 12px"}}>
+          <span style={{fontWeight:800,color:"var(--text2)"}}>👤 Quem está importando</span>
+          <select value={quemNome} disabled={!!busy} onChange={e=>setQuem(e.target.value)} title="Aparece como “criado por” no post e no checklist do Kanban" style={{border:"1px solid var(--border2)",borderRadius:8,padding:"4px 8px",fontSize:12.5,fontWeight:700,fontFamily:"inherit",background:"var(--bg2)",color:"var(--text)",minWidth:170}}>
+            {nomesColab.map(n=><option key={n} value={n}>{n}</option>)}
+          </select>
+          <a href="/modelos/modelo-legendas-onedrive.xlsx" download style={{marginLeft:"auto",color:"#15803d",fontWeight:800,fontSize:12,textDecoration:"none"}}>⬇ Modelo de planilha</a>
+        </div>
         {!temApi&&<div style={{color:"#92400e",background:"#fef3c7",borderRadius:9,padding:"6px 10px"}}>Este navegador não lembra a pasta: você escolhe a pasta a cada importação. No <b>Chrome</b> ou no <b>Edge</b> do computador ela fica lembrada.</div>}
+        {busy&&<div style={{display:"flex",gap:8,alignItems:"center",background:"#eef2ff",color:"#3730a3",border:"1px solid #c7d2fe",borderRadius:10,padding:"8px 12px",fontWeight:700}}>
+          <span>⏳</span>
+          <span style={{overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{prog||"Trabalhando…"}</span>
+          <span style={{marginLeft:"auto",fontSize:11,fontWeight:600,color:"#6366f1"}}>não feche esta janela</span>
+        </div>}
         {primeiraGeral?<div style={{border:"1.5px solid #a5b4fc",background:"#eef2ff",borderRadius:12,padding:"12px 14px"}}>
           <div style={{fontWeight:900,color:"#4338ca",marginBottom:6}}>Primeira importação da pasta geral</div>
           {primeiraGeral.nTudo===0?<div style={{color:"#9a3412",background:"#fff7ed",borderRadius:9,padding:"8px 10px"}}>
@@ -10818,37 +10835,41 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
             <Btn onClick={()=>setPrimeira(null)} v="ghost" sz="sm">Cancelar</Btn>
           </div>
         </div>:<>
-          <div style={{border:"1px solid #c7d2fe",background:"var(--bg3)",borderRadius:12,padding:"10px 12px"}}>
-            <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>
-              <b>🗂️ Pasta geral POST</b><span style={{color:"var(--text3)"}}>{pastaGeral?"📁 "+pastaGeral:"todos os clientes numa pasta só"}</span>
-              <span style={{marginLeft:"auto",display:"flex",gap:6}}>
-                {busy==="__geral__"?<span style={{color:"#4f46e5",fontWeight:700}}>⏳ {prog}</span>:<>
-                  {(pastaGeral||!temApi)&&<label title="Opcional: importar só as imagens deste dia" style={{display:"flex",alignItems:"center",gap:4,fontSize:11.5,fontWeight:700,color:"var(--text3)"}}>📅<input type="date" value={soDia} onChange={e=>setSoDia(e.target.value)} style={{border:"1px solid var(--border2)",borderRadius:7,padding:"2px 5px",fontSize:11.5,fontFamily:"inherit",background:"var(--bg2)",color:"var(--text)"}}/>{soDia&&<button onClick={()=>setSoDia("")} title="Limpar o dia" style={{border:"none",background:"transparent",cursor:"pointer",color:"var(--text4)",padding:0}}>✕</button>}</label>}
-                  {temApi&&pastaGeral&&<button disabled={!!busy} onClick={importarGeral} style={btn("#4f46e5","#eef2ff")}>{soDia?"⬇ Importar dia "+soDia.split("-").reverse().slice(0,2).join("/"):"⬇ Importar novas"}</button>}
-                  <button disabled={!!busy} onClick={escolherGeral} style={btn("#0369a1","#e0f2fe")}>{temApi?(pastaGeral?"Trocar pasta":"Escolher pasta POST"):"Escolher pasta POST e importar"}</button>
-                  {temApi&&pastaGeral&&<button disabled={!!busy} onClick={esquecerGeral} title="Esquecer a pasta neste computador" style={btn("#94a3b8","var(--bg2)")}>✕</button>}
-                </>}
-              </span>
+          {/* pasta geral: o caminho principal */}
+          <div style={{border:"1.5px solid #c7d2fe",background:"linear-gradient(180deg,#f5f7ff,var(--bg2))",borderRadius:14,padding:"14px 16px",display:"flex",flexDirection:"column",gap:10}}>
+            <div style={{display:"flex",gap:12,alignItems:"center"}}>
+              <div style={{width:42,height:42,borderRadius:12,background:"#e0e7ff",display:"flex",alignItems:"center",justifyContent:"center",fontSize:22,flexShrink:0}}>🗂️</div>
+              <div style={{minWidth:0}}>
+                <div style={{fontWeight:900,fontSize:14.5,color:"var(--text)"}}>Pasta geral <span style={{fontWeight:600,fontSize:12,color:"var(--text3)"}}>· todos os clientes</span></div>
+                <div style={{fontSize:12,color:pastaGeral?"#4338ca":"var(--text4)",fontWeight:pastaGeral?700:500}}>{pastaGeral?"📁 "+pastaGeral:"Nenhuma pasta escolhida neste computador"}</div>
+              </div>
+              {temApi&&pastaGeral&&<span style={{marginLeft:"auto",display:"flex",gap:6}}>
+                <button disabled={!!busy} onClick={escolherGeral} style={btn("#0369a1","#e0f2fe")}>Trocar pasta</button>
+                <button disabled={!!busy} onClick={esquecerGeral} title="Esquecer a pasta neste computador" style={btn("#94a3b8","var(--bg2)")}>✕</button>
+              </span>}
             </div>
-            <div style={{fontSize:11.5,color:"var(--text4)",marginTop:4}}>Estrutura: <b>POST / 09-12-2026 / Cliente / Feed · Stories · Reels</b> (ou POST / ano / mês / dia / Cliente). A data do post é a da pasta do dia; <b>subpasta dentro de Feed = carrossel</b>. O cliente é reconhecido pelo nome da pasta (ou pelo “Nome da pasta” do Kit da marca). Planilha na pasta do cliente vale só para ele; na pasta do dia, para todos (coluna “Cliente” opcional).</div>
+            {(pastaGeral||!temApi)?<div style={{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap"}}>
+              <label title="Opcional: importar só as imagens deste dia" style={{display:"flex",alignItems:"center",gap:6,fontSize:12,fontWeight:700,color:"var(--text3)",background:"var(--bg2)",border:"1px solid var(--border2)",borderRadius:9,padding:"4px 8px"}}>📅 Só o dia
+                <input type="date" value={soDia} onChange={e=>setSoDia(e.target.value)} style={{border:"none",outline:"none",fontSize:12,fontFamily:"inherit",background:"transparent",color:"var(--text)"}}/>
+                {soDia&&<button onClick={()=>setSoDia("")} title="Limpar o dia (importa todas as novas)" style={{border:"none",background:"transparent",cursor:"pointer",color:"var(--text4)",padding:0}}>✕</button>}
+              </label>
+              <span style={{marginLeft:"auto"}}><Btn onClick={temApi?importarGeral:escolherGeral} disabled={!!busy} col="#4f46e5">{!temApi?"📁 Escolher pasta e importar":soDia?"⬇ Importar dia "+soDia.split("-").reverse().slice(0,2).join("/"):"⬇ Importar novas"}</Btn></span>
+            </div>:<div><Btn onClick={escolherGeral} disabled={!!busy} col="#4f46e5">📁 Escolher a pasta POST</Btn></div>}
+            <details style={{fontSize:11.5,color:"var(--text3)"}}>
+              <summary style={{cursor:"pointer",fontWeight:700,color:"#4f46e5"}}>Como organizar as pastas</summary>
+              <div style={{marginTop:6,display:"flex",flexDirection:"column",gap:6}}>
+                <pre style={{margin:0,background:"var(--bg3)",borderRadius:8,padding:"8px 10px",fontSize:11.5,lineHeight:1.5,whiteSpace:"pre-wrap",fontFamily:"ui-monospace,Consolas,monospace",color:"var(--text2)"}}>{"POST\n└ 09-12-2026          ← a data do post\n   └ Li7erae           ← o cliente\n      ├ Feed           ← cada imagem = 1 post (vídeo = reels)\n      │  └ Natal       ← subpasta = carrossel\n      ├ Stories\n      ├ Reels\n      └ legendas.xlsx  ← legendas deste cliente no dia"}</pre>
+                <div>Também serve <b>POST / 2026 / 12 / 09 / Cliente</b>. O cliente é reconhecido pelo nome da pasta (ou pelo “Nome da pasta no OneDrive” do Kit da marca). Planilha solta na pasta do dia vale para todos os clientes (coluna “Cliente” opcional). Com data, o post vai para <b>Aprovação</b> e dá baixa no checklist do Kanban. Nada é alterado na pasta.</div>
+              </div>
+            </details>
           </div>
-          <div style={{fontSize:11.5,color:"var(--text3)",fontWeight:800,marginBottom:-6}}>Ou uma pasta por cliente:</div>
-          <div style={{display:"flex",flexDirection:"column"}}>
-            {contas.map(c=>(<div key={c.id} style={{display:"flex",gap:8,alignItems:"center",padding:"7px 0",borderTop:"1px solid var(--border)",flexWrap:"wrap"}}>
-              <IgAvatar conta={c} size={24}/><b style={{minWidth:120}}>{c.nome}</b>
-              <span style={{color:pastas[c.id]?"var(--text3)":"var(--text4)"}}>{pastas[c.id]?"📁 "+pastas[c.id]:"nenhuma pasta escolhida"}</span>
-              <span style={{marginLeft:"auto",display:"flex",gap:6}}>
-                {busy===c.id?<span style={{color:"#4f46e5",fontWeight:700}}>⏳ {prog}</span>:<>
-                  {orfas[c.id]>0&&<button disabled={!!busy} onClick={()=>reimportarExcluidos(c)} title="Imagens já importadas cujo post foi excluído à mão" style={btn("#9a3412","#ffedd5")}>↺ Reimportar {orfas[c.id]} de post excluído</button>}
-                  {ignoradas[c.id]>0&&<button disabled={!!busy} onClick={()=>recuperar(c)} title="Imagens que ficaram de fora na primeira importação" style={btn("#9a3412","#ffedd5")}>↺ Trazer {ignoradas[c.id]} que ficaram de fora</button>}
-                  {temApi&&pastas[c.id]&&<button disabled={!!busy} onClick={()=>importarNovas(c)} style={btn("#4f46e5","#eef2ff")}>⬇ Importar novas</button>}
-                  <button disabled={!!busy} onClick={()=>escolher(c)} style={btn("#0369a1","#e0f2fe")}>{temApi?(pastas[c.id]?"Trocar pasta":"Escolher pasta"):"Escolher pasta e importar"}</button>
-                  {temApi&&pastas[c.id]&&<button disabled={!!busy} onClick={()=>esquecer(c)} title="Esquecer a pasta neste computador" style={btn("#94a3b8","var(--bg2)")}>✕</button>}
-                </>}
-              </span>
-            </div>))}
-          </div>
-          {desfaziveisTodos.length>0&&!desf&&<div><button disabled={!!busy} onClick={()=>setDesf({data:"",conta:"",sel:[]})} style={btn("#b91c1c","#fef2f2")}>↩ Desfazer importações… ({desfaziveisTodos.length} ainda não agendadas)</button></div>}
+          {/* ferramentas */}
+          {(desfaziveisTodos.length>0||contas.some(c=>orfas[c.id]>0||ignoradas[c.id]>0))&&!desf&&<div style={{display:"flex",gap:6,flexWrap:"wrap",alignItems:"center"}}>
+            <span style={{fontSize:11.5,fontWeight:800,color:"var(--text3)",marginRight:2}}>Ferramentas:</span>
+            {desfaziveisTodos.length>0&&<button disabled={!!busy} onClick={()=>setDesf({data:"",conta:"",sel:[]})} style={btn("#b91c1c","#fef2f2")}>↩ Desfazer importações… ({desfaziveisTodos.length})</button>}
+            {contas.filter(c=>orfas[c.id]>0).map(c=><button key={"o"+c.id} disabled={!!busy} onClick={()=>reimportarExcluidos(c)} title="Imagens já importadas cujo post foi excluído à mão" style={btn("#9a3412","#ffedd5")}>↺ {c.nome}: reimportar {orfas[c.id]} de post excluído</button>)}
+            {contas.filter(c=>ignoradas[c.id]>0).map(c=><button key={"i"+c.id} disabled={!!busy} onClick={()=>recuperar(c)} title="Imagens que ficaram de fora na primeira importação" style={btn("#9a3412","#ffedd5")}>↺ {c.nome}: trazer {ignoradas[c.id]} que ficaram de fora</button>)}
+          </div>}
           {desf&&<div style={{border:"1.5px solid #fecaca",background:"#fff7f7",borderRadius:12,padding:"10px 12px",display:"flex",flexDirection:"column",gap:8}}>
             <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>
               <b style={{color:"#b91c1c"}}>↩ Desfazer importações</b>
@@ -10875,10 +10896,28 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
               <div>{busy==="__desf__"?<span style={{color:"#b91c1c",fontWeight:700}}>⏳ {prog}</span>:<button disabled={!!busy||!desf.sel.length} onClick={()=>desfazerPosts(desfaziveisTodos.filter(p=>desf.sel.includes(p.id)))} style={{...btn("#fff","#dc2626"),opacity:desf.sel.length?1:.5}}>↩ Desfazer {desf.sel.length} selecionado(s)</button>}</div>
             </>}
           </div>}
-          {temApi&&Object.keys(pastas).length>1&&<div><Btn onClick={importarTodas} disabled={!!busy} sz="sm" col="#4f46e5">⬇ Importar novas de todas as contas</Btn></div>}
+          {/* pasta por cliente: caminho alternativo, recolhido */}
+          <details open={Object.keys(pastas).length>0||undefined} style={{border:"1px solid var(--border)",borderRadius:12,padding:"8px 12px"}}>
+            <summary style={{cursor:"pointer",fontWeight:800,color:"var(--text2)",fontSize:12.5}}>Pasta por cliente <span style={{fontWeight:600,color:"var(--text4)"}}>· {Object.keys(pastas).length?Object.keys(pastas).length+" com pasta escolhida":"opcional — use só se não usar a pasta geral"}</span></summary>
+            <div style={{display:"flex",flexDirection:"column",marginTop:6}}>
+              {contas.map(c=>(<div key={c.id} style={{display:"flex",gap:8,alignItems:"center",padding:"7px 0",borderTop:"1px solid var(--border)",flexWrap:"wrap"}}>
+                <IgAvatar conta={c} size={24}/><b style={{minWidth:120}}>{c.nome}</b>
+                <span style={{color:pastas[c.id]?"var(--text3)":"var(--text4)",fontSize:12}}>{pastas[c.id]?"📁 "+pastas[c.id]:"—"}</span>
+                <span style={{marginLeft:"auto",display:"flex",gap:6}}>
+                  {temApi&&pastas[c.id]&&<button disabled={!!busy} onClick={()=>importarNovas(c)} style={btn("#4f46e5","#eef2ff")}>⬇ Importar novas</button>}
+                  <button disabled={!!busy} onClick={()=>escolher(c)} style={btn("#0369a1","#e0f2fe")}>{temApi?(pastas[c.id]?"Trocar pasta":"Escolher pasta"):"Escolher pasta e importar"}</button>
+                  {temApi&&pastas[c.id]&&<button disabled={!!busy} onClick={()=>esquecer(c)} title="Esquecer a pasta neste computador" style={btn("#94a3b8","var(--bg2)")}>✕</button>}
+                </span>
+              </div>))}
+              {temApi&&Object.keys(pastas).length>1&&<div style={{paddingTop:8}}><Btn onClick={importarTodas} disabled={!!busy} sz="sm" col="#4f46e5">⬇ Importar novas de todas as contas</Btn></div>}
+            </div>
+          </details>
         </>}
-        <div style={{fontSize:11.5,color:"var(--text4)"}}>Planilha: colunas <b>Imagem</b> e <b>Legenda</b> (opcionais: Hashtags, Data, Hora, Tipo). <b>Com Data</b>, o post vai para <b>Aprovação</b> e dá baixa no checklist do Kanban; <b>sem Data</b>, fica em <b>Produção</b> até a data ser definida. <a href="/modelos/modelo-legendas-onedrive.xlsx" download style={{color:"#15803d",fontWeight:800}}>⬇ Modelo de planilha</a></div>
-        {log.length>0&&<div style={{maxHeight:180,overflowY:"auto",background:"var(--bg3)",borderRadius:9,padding:"8px 10px",fontSize:12}}>{log.map((t,i)=><div key={i}>{t}</div>)}</div>}
+        {/* resultado */}
+        {log.length>0&&<div style={{border:"1px solid var(--border)",borderRadius:12,overflow:"hidden"}}>
+          <div style={{display:"flex",alignItems:"center",padding:"6px 12px",background:"var(--bg3)",fontWeight:800,fontSize:12,color:"var(--text2)"}}>Resultado<button onClick={()=>setLog([])} style={{marginLeft:"auto",border:"none",background:"transparent",cursor:"pointer",color:"var(--text4)",fontSize:11.5,fontWeight:700,fontFamily:"inherit"}}>Limpar</button></div>
+          <div style={{maxHeight:170,overflowY:"auto",padding:"6px 12px",fontSize:12,display:"flex",flexDirection:"column",gap:3}}>{log.map((t,i)=><div key={i} style={{color:/^⚠️|^❌|^⛔/.test(t)?"#9a3412":/^✅/.test(t)?"#166534":"var(--text2)"}}>{t}</div>)}</div>
+        </div>}
       </div>
     </Modal>
   </>);
@@ -13359,7 +13398,7 @@ function InstagramPage({toast,data,myCollab,isAdmin,userName}){
         <div style={{width:42,height:42,borderRadius:12,background:"linear-gradient(45deg,#f9ce34,#ee2a7b,#6228d7)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:22,color:"#fff"}}>📸</div>
         <div><div className="ig-titulo" style={{fontSize:24,fontWeight:900,color:"var(--text)",lineHeight:1.1}}>Instagram</div><div style={{fontSize:12,color:"var(--text3)"}}>Planejamento e postagem · {contasAtivas.length} conta(s)</div></div>
         <div style={{marginLeft:"auto",display:"flex",gap:8,flexWrap:"wrap"}}>
-          <IgImportarPasta ig={ig} atualizar={atualizar} toast={toast} userName={userName}/>
+          <IgImportarPasta ig={ig} atualizar={atualizar} toast={toast} userName={userName} collaborators={collaborators}/>
           {isAdmin&&odInstalado&&<IgOneDrivePainel ig={ig} toast={toast}/>}
           {isAdmin&&<IgArquivoMensal ig={ig} atualizar={atualizar} toast={toast} contaDe={contaDe} userName={userName}/>}
           {isAdmin&&<IgMigrarMidias ig={ig} atualizar={atualizar} toast={toast}/>}
@@ -14958,7 +14997,7 @@ function App(){
           })}
         </nav>
         <div className="sb-bottom" style={{padding:"10px 10px 14px",borderTop:"1px solid rgba(255,255,255,.06)"}}>
-          {!sideCol&&<div title="Versão do sistema publicada — confira se todos estão na mesma" style={{fontSize:9.5,color:"rgba(255,255,255,.35)",textAlign:"center",marginBottom:6}}>{window.__MDTEC_VERSAO||"v.00.1.4.9"}</div>}
+          {!sideCol&&<div title="Versão do sistema publicada — confira se todos estão na mesma" style={{fontSize:9.5,color:"rgba(255,255,255,.35)",textAlign:"center",marginBottom:6}}>{window.__MDTEC_VERSAO||"v.00.1.5.0"}</div>}
           {/* Usuário logado */}
           {!sideCol&&(
             <div style={{display:"flex",alignItems:"center",gap:8,padding:"8px 10px",borderRadius:9,background:"rgba(255,255,255,.04)",marginBottom:8}}>

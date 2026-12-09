@@ -10576,7 +10576,7 @@ const impPodarAntes=(raiz,desde)=>desde?(caminho)=>{
     return pre<desde.slice(0,pre.length);}
   return false;}:null;
 // separa a lista da pasta geral por cliente
-function impSepararGeral(lista,contas,desde=""){
+function impSepararGeral(lista,contas,desde="",soData=""){
   const porConta=new Map(),semCliente=new Set(),ambiguos=new Set(),planilhasDia=[];let fora=0,nMidias=0;
   for(const x of lista){
     if(impOculto(x.nome))continue;
@@ -10584,6 +10584,7 @@ function impSepararGeral(lista,contas,desde=""){
     const info=impLerCaminhoGeral(x);
     if(!info){if(midia)fora++;continue;}
     if(desde&&info.data<desde)continue;
+    if(soData&&info.data!==soData)continue;
     if(!info.cliente){if(/\.xlsx$/i.test(x.nome))planilhasDia.push({data:info.data,x});else if(midia)fora++;continue;}
     const{conta,ambiguo}=impAcharConta(info.cliente,contas);
     if(!conta){if(midia)(ambiguo?ambiguos:semCliente).add(info.cliente);continue;}
@@ -10594,9 +10595,9 @@ function impSepararGeral(lista,contas,desde=""){
   }
   return{porConta,semCliente:[...semCliente],ambiguos:[...ambiguos],planilhasDia,fora,nMidias};
 }
-async function impImportarGeral(lista,contas,{atualizar,quem,aoAvancar,desde=""}){
+async function impImportarGeral(lista,contas,{atualizar,quem,aoAvancar,desde="",soData=""}){
   const res={importados:0,atualizados:0,avisos:[],porConta:[]};
-  const sep=impSepararGeral(lista,contas,desde);
+  const sep=impSepararGeral(lista,contas,desde,soData);
   // legendas: planilha solta na pasta do dia vale para todos os clientes do dia (coluna "Cliente" opcional filtra);
   // planilha/.txt dentro da pasta do cliente vale só para ele naquele dia e tem prioridade
   const brutos=new Map();const pegar=(e)=>{if(!brutos.has(e))brutos.set(e,{linhas:[],textos:[]});return brutos.get(e);};
@@ -10656,7 +10657,7 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
     else if(temApi&&pastaGeral)await importarGeral();
     else add("↺ "+conta.nome+": liberadas. Agora escolha a pasta e importe.");
   };
-  React.useEffect(()=>{if(open)carregarIgnoradas();},[open]); // eslint-disable-line
+  React.useEffect(()=>{if(open){carregarIgnoradas();setLog([]);setDesf(null);}},[open]); // eslint-disable-line
   // tira do registro as imagens marcadas para não importar desta conta e importa de novo
   const recuperar=async(conta)=>{
     if(!window.confirm("Trazer as "+(ignoradas[conta.id]||0)+" imagem(ns) de "+conta.nome+" que ficaram de fora na primeira importação?"))return;
@@ -10711,19 +10712,25 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
     if(lista)await importar(conta,lista);
   };
   const importarTodas=async()=>{for(const c of contas.filter(c=>pastas[c.id])){const lista=await lerLembrada(c);if(lista)await executar(c,lista,"novas");}};
-  // desfaz as importações deste cliente que ainda não foram agendadas/publicadas: tira os posts, as imagens e o registro
-  const desfaziveis=(c)=>(ig.posts||[]).filter(p=>p.origem==="pasta"&&p.contaId===c.id&&["rascunho","producao","aprovacao"].includes(p.status));
-  const desfazer=async(conta)=>{
-    const alvo=desfaziveis(conta);if(!alvo.length)return;
-    if(!window.confirm("Desfazer a importação de "+conta.nome+"?\n\nRemove "+alvo.length+" post(s) importado(s) que ainda estão em Rascunho/Produção/Aprovação e as imagens deles. Posts agendados ou publicados não são tocados. Depois você pode importar de novo."))return;
-    setBusy(conta.id);setProg("Desfazendo…");
+  // desfaz importações ainda não agendadas/publicadas, escolhendo quais: tira os posts, as imagens e o registro
+  // (o registro sai para a imagem poder ser importada de novo)
+  const DESF_ST=["rascunho","producao","aprovacao"];
+  const desfaziveisTodos=(ig.posts||[]).filter(p=>p.origem==="pasta"&&DESF_ST.includes(p.status));
+  const [desf,setDesf]=React.useState(null); // {data, conta, sel:[ids]}
+  const desfVisiveis=desf?desfaziveisTodos.filter(p=>(!desf.data||p.data===desf.data)&&(!desf.conta||p.contaId===desf.conta)).sort((a,b)=>(b.data||"").localeCompare(a.data||"")||(a.contaId||"").localeCompare(b.contaId||"")):[];
+  const desfazerPosts=async(alvo)=>{
+    if(!alvo.length)return;
+    if(!window.confirm("Desfazer "+alvo.length+" post(s) importado(s)?\n\nRemove os posts e as imagens deles. Posts agendados ou publicados não são tocados. As imagens continuam na pasta e podem ser importadas de novo."))return;
+    setBusy("__desf__");setProg("Desfazendo…");
     const ids=new Set(alvo.map(p=>p.id));
-    const ok=await atualizar(d=>({...d,posts:(d.posts||[]).filter(p=>!(ids.has(p.id)&&p.origem==="pasta"&&["rascunho","producao","aprovacao"].includes(p.status)))}),"⚠️ Não consegui desfazer. Nada foi alterado.");
+    const ok=await atualizar(d=>({...d,posts:(d.posts||[]).filter(p=>!(ids.has(p.id)&&p.origem==="pasta"&&DESF_ST.includes(p.status)))}),"⚠️ Não consegui desfazer. Nada foi alterado.");
     if(ok){
       await gravarMesclado(IMP_ROW_ID,(rem)=>{const itens={...((rem&&rem.itens)||{})};Object.keys(itens).forEach(k=>{if(itens[k]&&ids.has(itens[k].post))delete itens[k];});return{...(rem||{}),itens};}).catch(()=>{});
       const restantes=(ig.posts||[]).filter(p=>!ids.has(p.id));
       for(const m of alvo.flatMap(p=>p.midias||[]))if(!igMidiaUsadaEmOutro(m,restantes))await igApagarMidia(m);
-      add("↩ "+conta.nome+": "+alvo.length+" post(s) importado(s) removido(s). Pode importar de novo.");
+      add("↩ "+alvo.length+" post(s) importado(s) removido(s). Podem ser importados de novo.");
+      setDesf(d=>d?{...d,sel:d.sel.filter(id=>!ids.has(id))}:d);
+      carregarIgnoradas();
     }
     setBusy("");setProg("");
   };
@@ -10733,12 +10740,13 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
   // depois da 1ª vez, olha só os últimos 60 dias (e nunca antes do "desde" escolhido)
   const desdeVarrer=(g)=>{const d=new Date();d.setDate(d.getDate()-60);const lim=impHojeISO(d);return(g.desde||"")>lim?g.desde:lim;};
   const geralLer=async(h,desde)=>{setProg("Lendo a pasta geral…");return impListarHandle(h,"",0,[],h.name,8,impPodarAntes(h.name,desde));};
-  const geralRodar=async(lista,desde)=>{
+  const [soDia,setSoDia]=React.useState(""); // pasta geral: importar só este dia (vazio = todas as novas)
+  const geralRodar=async(lista,desde,dia="")=>{
     setBusy("__geral__");setProg("Lendo as planilhas…");
     try{
-      const r=await impImportarGeral(lista,contas,{atualizar,quem:quemImp,desde,aoAvancar:(t)=>setProg("Enviando "+t)});
+      const r=await impImportarGeral(lista,contas,{atualizar,quem:quemImp,desde,soData:dia,aoAvancar:(t)=>setProg("Enviando "+t)});
       const comNovidade=r.porConta.filter(x=>x.importados||x.atualizados);
-      if(!comNovidade.length)add("• Pasta geral: nenhuma imagem nova"+(desde?" (de "+desde.split("-").reverse().join("/")+" em diante)":"")+".");
+      if(!comNovidade.length)add("• Pasta geral: nenhuma imagem nova"+(dia?" no dia "+dia.split("-").reverse().join("/"):desde?" (de "+desde.split("-").reverse().join("/")+" em diante)":"")+".");
       const vistas=r.porConta.reduce((a,x)=>a+(x.jaVistas||0),0);
       if(!comNovidade.length&&vistas)add("   ("+vistas+" imagem(ns) já tinham sido importadas antes.)");
       comNovidade.forEach(x=>add((x.importados?"✅ ":"• ")+x.conta.nome+": "+x.importados+" importada(s)"+(x.atualizados?", "+x.atualizados+" post(s) completado(s) pela planilha":"")+"."));
@@ -10750,6 +10758,9 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
   };
   const geralComecar=async(lista,jaLido)=>{
     const g=jaLido!==undefined?jaLido:await geralEstado();
+    if(soDia){ // dia escolhido no campo: importa só ele (conta como a decisão da 1ª vez: de hoje em diante)
+      if(!g)await gravarMesclado(IMP_ROW_ID,(rem)=>({...(rem||{}),itens:(rem&&rem.itens)||{},geral:{desde:impHojeISO(),em:new Date().toISOString(),por:userName||""}}));
+      await geralRodar(lista,"",soDia);return;}
     if(!g){const hoje=impHojeISO(),ini=desdeVarrer({});const tudo=impSepararGeral(lista,contas,ini),daqui=impSepararGeral(lista,contas,hoje);
       const raiz=(lista[0]&&lista[0].raiz)||"",nArq=lista.filter(x=>IMP_IMG.test(x.nome)||IMP_VID.test(x.nome)).length;
       setPrimeiraGeral({lista,hoje,ini,raiz,nArq,nTudo:tudo.nMidias,nHoje:daqui.nMidias,clientes:[...tudo.porConta.values()].map(x=>x.conta.nome),semCliente:tudo.semCliente,fora:tudo.fora});return;}
@@ -10764,14 +10775,14 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
     if(!temApi){alvoInput.current={geral:true};inputRef.current&&inputRef.current.click();return;}
     let h;try{h=await window.showDirectoryPicker({id:"mdtec-geral",mode:"read"});}catch(e){return;}
     await igIdb.set("pasta:__geral__",h);setPastaGeral(h.name);
-    setBusy("__geral__");const g=await geralEstado();const lista=await geralLer(h,desdeVarrer(g||{}));setBusy("");setProg("");
+    setBusy("__geral__");const g=await geralEstado();const lista=await geralLer(h,soDia||desdeVarrer(g||{}));setBusy("");setProg("");
     await geralComecar(lista,g);
   };
   const importarGeral=async()=>{
     const h=await igIdb.get("pasta:__geral__");if(!h)return;
     let perm="granted";try{perm=await h.queryPermission({mode:"read"});if(perm!=="granted")perm=await h.requestPermission({mode:"read"});}catch(e){perm="denied";}
     if(perm!=="granted"){toast("Permita o acesso à pasta para importar (no Chrome, marque “Permitir em todas as visitas”).","warn",8000);return;}
-    setBusy("__geral__");const g=await geralEstado();const lista=await geralLer(h,desdeVarrer(g||{}));setBusy("");setProg("");
+    setBusy("__geral__");const g=await geralEstado();const lista=await geralLer(h,soDia||desdeVarrer(g||{}));setBusy("");setProg("");
     await geralComecar(lista,g);
   };
   const esquecerGeral=async()=>{await igIdb.del("pasta:__geral__");setPastaGeral("");};
@@ -10812,7 +10823,8 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
               <b>🗂️ Pasta geral POST</b><span style={{color:"var(--text3)"}}>{pastaGeral?"📁 "+pastaGeral:"todos os clientes numa pasta só"}</span>
               <span style={{marginLeft:"auto",display:"flex",gap:6}}>
                 {busy==="__geral__"?<span style={{color:"#4f46e5",fontWeight:700}}>⏳ {prog}</span>:<>
-                  {temApi&&pastaGeral&&<button disabled={!!busy} onClick={importarGeral} style={btn("#4f46e5","#eef2ff")}>⬇ Importar novas</button>}
+                  {(pastaGeral||!temApi)&&<label title="Opcional: importar só as imagens deste dia" style={{display:"flex",alignItems:"center",gap:4,fontSize:11.5,fontWeight:700,color:"var(--text3)"}}>📅<input type="date" value={soDia} onChange={e=>setSoDia(e.target.value)} style={{border:"1px solid var(--border2)",borderRadius:7,padding:"2px 5px",fontSize:11.5,fontFamily:"inherit",background:"var(--bg2)",color:"var(--text)"}}/>{soDia&&<button onClick={()=>setSoDia("")} title="Limpar o dia" style={{border:"none",background:"transparent",cursor:"pointer",color:"var(--text4)",padding:0}}>✕</button>}</label>}
+                  {temApi&&pastaGeral&&<button disabled={!!busy} onClick={importarGeral} style={btn("#4f46e5","#eef2ff")}>{soDia?"⬇ Importar dia "+soDia.split("-").reverse().slice(0,2).join("/"):"⬇ Importar novas"}</button>}
                   <button disabled={!!busy} onClick={escolherGeral} style={btn("#0369a1","#e0f2fe")}>{temApi?(pastaGeral?"Trocar pasta":"Escolher pasta POST"):"Escolher pasta POST e importar"}</button>
                   {temApi&&pastaGeral&&<button disabled={!!busy} onClick={esquecerGeral} title="Esquecer a pasta neste computador" style={btn("#94a3b8","var(--bg2)")}>✕</button>}
                 </>}
@@ -10827,7 +10839,6 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
               <span style={{color:pastas[c.id]?"var(--text3)":"var(--text4)"}}>{pastas[c.id]?"📁 "+pastas[c.id]:"nenhuma pasta escolhida"}</span>
               <span style={{marginLeft:"auto",display:"flex",gap:6}}>
                 {busy===c.id?<span style={{color:"#4f46e5",fontWeight:700}}>⏳ {prog}</span>:<>
-                  {desfaziveis(c).length>0&&<button disabled={!!busy} onClick={()=>desfazer(c)} title="Remove os posts importados que ainda não foram agendados/publicados (para importar de novo)" style={btn("#b91c1c","#fef2f2")}>↩ Desfazer ({desfaziveis(c).length})</button>}
                   {orfas[c.id]>0&&<button disabled={!!busy} onClick={()=>reimportarExcluidos(c)} title="Imagens já importadas cujo post foi excluído à mão" style={btn("#9a3412","#ffedd5")}>↺ Reimportar {orfas[c.id]} de post excluído</button>}
                   {ignoradas[c.id]>0&&<button disabled={!!busy} onClick={()=>recuperar(c)} title="Imagens que ficaram de fora na primeira importação" style={btn("#9a3412","#ffedd5")}>↺ Trazer {ignoradas[c.id]} que ficaram de fora</button>}
                   {temApi&&pastas[c.id]&&<button disabled={!!busy} onClick={()=>importarNovas(c)} style={btn("#4f46e5","#eef2ff")}>⬇ Importar novas</button>}
@@ -10837,6 +10848,33 @@ function IgImportarPasta({ig,atualizar,toast,userName}){
               </span>
             </div>))}
           </div>
+          {desfaziveisTodos.length>0&&!desf&&<div><button disabled={!!busy} onClick={()=>setDesf({data:"",conta:"",sel:[]})} style={btn("#b91c1c","#fef2f2")}>↩ Desfazer importações… ({desfaziveisTodos.length} ainda não agendadas)</button></div>}
+          {desf&&<div style={{border:"1.5px solid #fecaca",background:"#fff7f7",borderRadius:12,padding:"10px 12px",display:"flex",flexDirection:"column",gap:8}}>
+            <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>
+              <b style={{color:"#b91c1c"}}>↩ Desfazer importações</b>
+              <input type="date" value={desf.data} onChange={e=>setDesf(d=>({...d,data:e.target.value,sel:[]}))} title="Filtrar pela data do post" style={{border:"1px solid var(--border2)",borderRadius:7,padding:"2px 5px",fontSize:11.5,fontFamily:"inherit",background:"var(--bg2)",color:"var(--text)"}}/>
+              <select value={desf.conta} onChange={e=>setDesf(d=>({...d,conta:e.target.value,sel:[]}))} style={{border:"1px solid var(--border2)",borderRadius:7,padding:"2px 5px",fontSize:11.5,fontFamily:"inherit",background:"var(--bg2)",color:"var(--text)"}}>
+                <option value="">Todos os clientes</option>{contas.map(c=><option key={c.id} value={c.id}>{c.nome}</option>)}
+              </select>
+              {(desf.data||desf.conta)&&<button onClick={()=>setDesf(d=>({...d,data:"",conta:"",sel:[]}))} style={btn("#94a3b8","var(--bg2)")}>Limpar filtros</button>}
+              <button onClick={()=>setDesf(null)} style={{...btn("#94a3b8","var(--bg2)"),marginLeft:"auto"}}>Fechar</button>
+            </div>
+            {desfVisiveis.length===0?<div style={{color:"var(--text4)"}}>Nenhum post importado {desf.data||desf.conta?"com esse filtro ":""}ainda não agendado.</div>:<>
+              <label style={{display:"flex",gap:6,alignItems:"center",fontWeight:700,fontSize:12}}><input type="checkbox" checked={desfVisiveis.every(p=>desf.sel.includes(p.id))} onChange={e=>setDesf(d=>({...d,sel:e.target.checked?desfVisiveis.map(p=>p.id):[]}))}/>Selecionar todos ({desfVisiveis.length})</label>
+              <div style={{maxHeight:220,overflowY:"auto",display:"flex",flexDirection:"column",gap:2}}>
+                {desfVisiveis.map(p=>{const c=contas.find(x=>x.id===p.contaId);const m=(p.midias||[])[0];const on=desf.sel.includes(p.id);
+                  return(<label key={p.id} style={{display:"flex",gap:8,alignItems:"center",padding:"4px 6px",borderRadius:8,background:on?"#fee2e2":"transparent",cursor:"pointer",fontSize:12}}>
+                    <input type="checkbox" checked={on} onChange={e=>setDesf(d=>({...d,sel:e.target.checked?[...d.sel,p.id]:d.sel.filter(x=>x!==p.id)}))}/>
+                    {m&&m.thumb?<img src={m.thumb} alt="" style={{width:30,height:30,objectFit:"cover",borderRadius:5,flexShrink:0}}/>:<span style={{width:30,height:30,borderRadius:5,background:"var(--bg3)",flexShrink:0}}/>}
+                    <span style={{minWidth:72,color:"var(--text3)"}}>{p.data?p.data.split("-").reverse().join("/"):"sem data"}</span>
+                    <b style={{minWidth:90}}>{c?c.nome:"?"}</b>
+                    <span style={{color:"var(--text3)",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{p.tipo}{(p.midias||[]).length>1?" ("+p.midias.length+")":""} · {p.od?.nomeGrupo||""}</span>
+                    <span style={{marginLeft:"auto",color:"var(--text4)",fontSize:11}}>{p.status==="aprovacao"?"aprovação":p.status==="producao"?"produção":p.status}</span>
+                  </label>);})}
+              </div>
+              <div>{busy==="__desf__"?<span style={{color:"#b91c1c",fontWeight:700}}>⏳ {prog}</span>:<button disabled={!!busy||!desf.sel.length} onClick={()=>desfazerPosts(desfaziveisTodos.filter(p=>desf.sel.includes(p.id)))} style={{...btn("#fff","#dc2626"),opacity:desf.sel.length?1:.5}}>↩ Desfazer {desf.sel.length} selecionado(s)</button>}</div>
+            </>}
+          </div>}
           {temApi&&Object.keys(pastas).length>1&&<div><Btn onClick={importarTodas} disabled={!!busy} sz="sm" col="#4f46e5">⬇ Importar novas de todas as contas</Btn></div>}
         </>}
         <div style={{fontSize:11.5,color:"var(--text4)"}}>Planilha: colunas <b>Imagem</b> e <b>Legenda</b> (opcionais: Hashtags, Data, Hora, Tipo). <b>Com Data</b>, o post vai para <b>Aprovação</b> e dá baixa no checklist do Kanban; <b>sem Data</b>, fica em <b>Produção</b> até a data ser definida. <a href="/modelos/modelo-legendas-onedrive.xlsx" download style={{color:"#15803d",fontWeight:800}}>⬇ Modelo de planilha</a></div>
@@ -13063,6 +13101,7 @@ function InstagramPage({toast,data,myCollab,isAdmin,userName}){
   // por cima da versão atual do banco: um salvamento atrasado não desfaz a etapa/aprovação que
   // outra pessoa (ou outro clique) gravou nesse meio-tempo.
   const salvarPost=async(p,fechar=true,base=null)=>{
+    if(fechar)setEditor(null); // fecha na hora; a gravação continua em segundo plano (falha → volta e avisa)
     const agora=new Date().toISOString();
     const antigo=ig.posts.find(x=>x.id===p.id);
     const next=igComQuando({...p,criadoPor:p.criadoPor||userName||"",criadoEm:p.criadoEm||agora,editadoEm:agora,editadoPor:userName||""});
@@ -13082,7 +13121,7 @@ function InstagramPage({toast,data,myCollab,isAdmin,userName}){
       return out;
     };
     const ok=await atualizar(d=>({...d,posts:d.posts.some(x=>x.id===next.id)?d.posts.map(x=>x.id===next.id?juntar(x):x):[...d.posts,juntar(null)]}));
-    if(ok&&fechar){toast("💾 Post salvo","ok");setEditor(null);}
+    if(ok&&fechar)toast("💾 Post salvo","ok");
     return ok;
   };
   const usadaEmOutro=(mid,postId)=>ig.posts.some(x=>x.id!==postId&&(x.midias||[]).some(m=>m.id===mid||(m.original&&m.original.id===mid))||(x.id!==postId&&x.capa&&x.capa.midia&&x.capa.midia.id===mid));
@@ -13146,7 +13185,7 @@ function InstagramPage({toast,data,myCollab,isAdmin,userName}){
     toast("✅ Marcado como publicado!","ok");setPostar(null);setEditor(null);
   };
   // salva o cadastro sem perder a conexão gravada pelo robô
-  const salvarContas=async(lista)=>{await igPrepararThumbs(lista);const ok=await atualizar(d=>({...d,contas:igTrocarThumbs(lista).map(c=>{const resto={...c};delete resto.conexao;const r=d.contas.find(x=>x.id===c.id);return r&&r.conexao?{...resto,conexao:r.conexao}:resto;})}));if(ok){toast("💾 Contas salvas","ok");setContasOpen(false);}};
+  const salvarContas=async(lista)=>{setContasOpen(false);await igPrepararThumbs(lista);const ok=await atualizar(d=>({...d,contas:igTrocarThumbs(lista).map(c=>{const resto={...c};delete resto.conexao;const r=d.contas.find(x=>x.id===c.id);return r&&r.conexao?{...resto,conexao:r.conexao}:resto;})}));if(ok)toast("💾 Contas salvas","ok");};
   const publicarSistema=async(p)=>{
     if(editor&&editor.id===p.id)await salvarPost(p,false);
     const r=await igApi("publicar",{postId:p.id});
@@ -14919,7 +14958,7 @@ function App(){
           })}
         </nav>
         <div className="sb-bottom" style={{padding:"10px 10px 14px",borderTop:"1px solid rgba(255,255,255,.06)"}}>
-          {!sideCol&&<div title="Versão do sistema publicada — confira se todos estão na mesma" style={{fontSize:9.5,color:"rgba(255,255,255,.35)",textAlign:"center",marginBottom:6}}>{window.__MDTEC_VERSAO||"v.00.1.4.8"}</div>}
+          {!sideCol&&<div title="Versão do sistema publicada — confira se todos estão na mesma" style={{fontSize:9.5,color:"rgba(255,255,255,.35)",textAlign:"center",marginBottom:6}}>{window.__MDTEC_VERSAO||"v.00.1.4.9"}</div>}
           {/* Usuário logado */}
           {!sideCol&&(
             <div style={{display:"flex",alignItems:"center",gap:8,padding:"8px 10px",borderRadius:9,background:"rgba(255,255,255,.04)",marginBottom:8}}>

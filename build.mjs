@@ -42,7 +42,7 @@ if (ambiente !== "production" && hUrl && hKey) {
 //    conferir se todo mundo está na versão nova.
 const quando = new Date().toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo", day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
 const commit = (process.env.VERCEL_GIT_COMMIT_SHA || "").slice(0, 7);
-const VERSAO = "151"; // número da versão: aparece como v.00.1.5.1
+const VERSAO = "152"; // número da versão: aparece como v.00.1.5.2
 const rotulo = "v.00." + VERSAO.split("").join(".") + " · " + quando + (commit ? " · " + commit : "");
 final = final.replace("<head>", "<head><script>window.__MDTEC_VERSAO=" + JSON.stringify(rotulo) + ";</script>");
 console.log("✓ " + rotulo);

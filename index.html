@@ -11461,7 +11461,7 @@ function IgRepublicarModal({post,contas,onClose,onCriar}){
   </Modal>);
 }
 
-function IgPostEditor({open,post,novo,contas,collaborators,companies,posts,userName,myCollabId,onClose,onSalvar,onExcluir,onPostar,onTentar,toast,onRepublicar}){
+function IgPostEditor({open,post,novo,contas,collaborators,companies,posts,userName,myCollabId,onClose,onSalvar,onExcluir,onPostar,onTentar,toast,onRepublicar,voltarLote}){
   const [f,setF]=React.useState(null);
   const [enviando,setEnviando]=React.useState(0);
   const [aba,setAba]=React.useState("conteudo");
@@ -11630,6 +11630,7 @@ function IgPostEditor({open,post,novo,contas,collaborators,companies,posts,userN
   return(
     <Modal open={open} onClose={fecharEditor} fecharFora={false} title={(ehNovo?"✨ Novo post":"✏️ Editar post")+(conta?" · @"+user:"")} width={1020}><div data-norascunho="">
       <div style={{display:"flex",flexDirection:"column",gap:10,marginBottom:12}}>
+        {voltarLote&&<div><button onClick={fecharEditor} title="Salva o que mudou e volta para a lista da aprovação em lote" style={{border:"1.5px solid #16a34a",background:"#f0fdf4",color:"#15803d",borderRadius:9,padding:"6px 12px",fontSize:12.5,fontWeight:800,cursor:"pointer",fontFamily:"inherit"}}>← Voltar para aprovação em lote</button></div>}
         <IgEtapas post={f}/>
         {conta&&<div style={{display:"flex",alignItems:"center",gap:10,padding:"8px 12px",borderRadius:12,background:(conta.cor||"#6366f1")+"14",border:"1.5px solid "+(conta.cor||"#6366f1")+"55"}}>
           <IgAvatar conta={conta} size={32}/>
@@ -13082,12 +13083,14 @@ function igMotivoNaoAprovar(p,temAl){
 }
 const igQuemAprovaPadrao=(c,userName)=>(c&&c.tipo!=="propria"?(c.contatoAprovacao||""):(userName||""));
 
-function IgAprovarLoteModal({posts,contaDe,temAlerta,userName,onClose,onAprovar,onAbrir}){
+function IgAprovarLoteModal({posts,contaDe,temAlerta,userName,onClose,onAprovar,onAbrir,inicial,onEstado}){
   const itens=React.useMemo(()=>posts.map(p=>({p,c:contaDe(p.contaId),motivo:igMotivoNaoAprovar(p,temAlerta(p))}))
     .sort((a,b)=>((a.c?.nome||"")+(a.p.data||"9999")+(a.p.hora||"")).localeCompare((b.c?.nome||"")+(b.p.data||"9999")+(b.p.hora||""))),[posts]);// eslint-disable-line
   const aptos=itens.filter(i=>!i.motivo);
-  const [sel,setSel]=React.useState(()=>new Set(aptos.map(i=>i.p.id)));
-  const [quem,setQuem]=React.useState("");
+  // ao voltar do "👁 Ver", mantém a seleção e o "Quem aprovou" de antes
+  const [sel,setSel]=React.useState(()=>new Set(inicial&&inicial.sel?inicial.sel:aptos.map(i=>i.p.id)));
+  const [quem,setQuem]=React.useState(()=>(inicial&&inicial.quem)||"");
+  React.useEffect(()=>{onEstado&&onEstado({sel:[...sel],quem});},[sel,quem]);// eslint-disable-line
   const [busy,setBusy]=React.useState(false);
   React.useEffect(()=>{setSel(s=>{const ok=new Set(aptos.map(i=>i.p.id));const n=new Set([...s].filter(id=>ok.has(id)));return n.size===s.size?s:n;});},[itens]);// eslint-disable-line
   const alterna=(id)=>setSel(s=>{const n=new Set(s);n.has(id)?n.delete(id):n.add(id);return n;});
@@ -13173,6 +13176,9 @@ function InstagramPage({toast,data,myCollab,isAdmin,userName}){
   const [repub,setRepub]=React.useState(null); // post
   const [contasOpen,setContasOpen]=React.useState(false);
   const [lote,setLote]=React.useState(false); // aprovação em lote (admin)
+  const loteEstado=React.useRef(null);   // seleção/"Quem aprovou" da janela do lote
+  const [voltarLote,setVoltarLote]=React.useState(false); // editor aberto pelo "👁 Ver" do lote
+  const abrirLote=()=>{loteEstado.current=null;setLote(true);};
   const [arrastando,setArrastando]=React.useState(null);
   const [estreito,setEstreito]=React.useState(()=>typeof window!=="undefined"&&window.innerWidth<720);
   // Verificação de conta errada em todos os posts não publicados (mostra o selo nos cards)
@@ -13355,6 +13361,8 @@ function InstagramPage({toast,data,myCollab,isAdmin,userName}){
     const fora=sel.length-res.ok;
     toast("✅ "+res.ok+" post(s) aprovado(s) e 📅 agendado(s)."+(fora>0?" "+fora+" ficaram de fora (alerta de conta errada ou alterados por outra pessoa agora há pouco).":"")+(res.semConexao?" ⚠️ "+res.semConexao+" de conta não conectada: conecte em 👤 Contas para o robô publicar.":""),fora>0||res.semConexao?"warn":"ok",10000);
   };
+  // editor aberto pelo lote: ao fechar (Voltar, Fechar, Salvar, Aprovar ou Excluir) volta para a janela do lote
+  React.useEffect(()=>{if(!editor&&voltarLote){setVoltarLote(false);setLote(true);}},[editor,voltarLote]);
   const reagendar=(p,dataISO)=>{
     if(p.data===dataISO)return;
     if(p.status==="publicado"){toast("⚠️ Post já publicado — não dá para mudar a data.","warn");return;}
@@ -13492,7 +13500,7 @@ function InstagramPage({toast,data,myCollab,isAdmin,userName}){
           style={{background:"var(--bg3)",borderRadius:12,padding:10,display:"flex",flexDirection:"column",gap:8,minHeight:200,border:"1px solid var(--border2)"}}>
           <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",fontSize:11.5,fontWeight:900,textTransform:"uppercase",letterSpacing:".05em",color:s.c}}>{s.ic} {s.l}<span style={{background:s.bg,color:s.c,borderRadius:20,padding:"1px 8px",fontSize:11}}>{nPub}</span></div>
           {s.k==="publicado"&&isAdmin&&nPub>0&&<button onClick={()=>{const ids=postsFiltrados.filter(p=>p.status==="publicado"&&!p.arquivado).map(p=>p.id);if(window.confirm("Arquivar os "+ids.length+" post(s) publicados"+(fConta?" desta conta":"")+"?\n\nEles saem do Kanban, mas nada é apagado: ficam em 📦 Publicados, no calendário e nos relatórios."))arquivarPosts(ids);}} style={{border:"1.5px dashed #86efac",background:"#f0fdf4",color:"#15803d",borderRadius:9,padding:"5px 8px",fontSize:11.5,fontWeight:800,cursor:"pointer",fontFamily:"inherit"}}>📦 Arquivar todos ({nPub})</button>}
-          {s.k==="aprovacao"&&isAdmin&&nPub>0&&<button onClick={()=>setLote(true)} title="Escolher vários posts e aprovar de uma vez (só administrador)" style={{border:"1.5px dashed #86efac",background:"#f0fdf4",color:"#15803d",borderRadius:9,padding:"5px 8px",fontSize:11.5,fontWeight:800,cursor:"pointer",fontFamily:"inherit"}}>✅ Aprovar em lote ({nPub})</button>}
+          {s.k==="aprovacao"&&isAdmin&&nPub>0&&<button onClick={abrirLote} title="Escolher vários posts e aprovar de uma vez (só administrador)" style={{border:"1.5px dashed #86efac",background:"#f0fdf4",color:"#15803d",borderRadius:9,padding:"5px 8px",fontSize:11.5,fontWeight:800,cursor:"pointer",fontFamily:"inherit"}}>✅ Aprovar em lote ({nPub})</button>}
           {lst.length===0&&<div style={{textAlign:"center",color:"var(--text4)",fontSize:11,padding:14}}>— vazio —</div>}
           {lst.map(p=>cardPost(p,false))}
           {s.k==="publicado"&&<div style={{fontSize:10.5,color:"var(--text4)",textAlign:"center"}}>🤖 só o robô coloca posts aqui</div>}
@@ -13561,7 +13569,7 @@ function InstagramPage({toast,data,myCollab,isAdmin,userName}){
         {kpiBtn("hoje",kpi.hoje,"para hoje","#be185d","#fdf2f8")}
         {kpiBtn("atrasados",kpi.atrasados,"atrasados","#b91c1c","#fee2e2")}
         {kpiBtn("aprovacao",kpi.aprovacao,"aguardando aprovação","#b45309","#fef3c7")}
-        {isAdmin&&postsLote.length>0&&<button onClick={()=>setLote(true)} title="Escolher vários posts e aprovar de uma vez" style={{display:"flex",alignItems:"center",gap:6,padding:"8px 14px",borderRadius:11,border:"1.5px solid #16a34a",background:"#f0fdf4",color:"#15803d",fontWeight:800,fontSize:12,cursor:"pointer",fontFamily:"inherit",whiteSpace:"nowrap"}}>✅ Aprovar em lote ({postsLote.length})</button>}
+        {isAdmin&&postsLote.length>0&&<button onClick={abrirLote} title="Escolher vários posts e aprovar de uma vez" style={{display:"flex",alignItems:"center",gap:6,padding:"8px 14px",borderRadius:11,border:"1.5px solid #16a34a",background:"#f0fdf4",color:"#15803d",fontWeight:800,fontSize:12,cursor:"pointer",fontFamily:"inherit",whiteSpace:"nowrap"}}>✅ Aprovar em lote ({postsLote.length})</button>}
         {myId&&kpiBtn("meus",kpi.meus,"comigo","#4338ca","#eef2ff")}
         {Object.keys(alertasMap).length>0&&kpiBtn("alertas",Object.keys(alertasMap).length,"🛡 com alerta de conta errada","#b91c1c","#fef2f2")}
         <div style={{display:"flex",alignItems:"baseline",gap:6,padding:"8px 14px",borderRadius:11,border:"1px solid #86efac55",background:"#f0fdf4"}}><span style={{fontSize:20,fontWeight:900,color:"#15803d",lineHeight:1}}>{kpi.publicadosMes}</span><span style={{fontSize:11,fontWeight:700,color:"#15803d"}}>publicados no mês</span></div>
@@ -13589,8 +13597,8 @@ function InstagramPage({toast,data,myCollab,isAdmin,userName}){
         :view==="calendario"?renderCalendario():view==="kanban"?renderKanban():renderLista()}
 
       <IgPostEditor open={!!editor} post={(editor&&ig.posts.find(x=>x.id===editor.id))||editor||{}} novo={!!editor&&!ig.posts.some(x=>x.id===editor.id)} posts={ig.posts} contas={contas} collaborators={collaborators} companies={companies} userName={userName} myCollabId={myId}
-        onClose={()=>setEditor(null)} onSalvar={salvarPost} onExcluir={excluirPost} onPostar={(p)=>setPostar(p)} onTentar={tentarDeNovo} toast={toast} onRepublicar={(p)=>setRepub(p)}/>
-      {lote&&isAdmin&&<IgAprovarLoteModal posts={postsLote} contaDe={contaDe} temAlerta={temAlerta} userName={userName} onClose={()=>setLote(false)} onAprovar={aprovarLote} onAbrir={(p)=>{setLote(false);setEditor(p);}}/>}
+        onClose={()=>setEditor(null)} onSalvar={salvarPost} onExcluir={excluirPost} onPostar={(p)=>setPostar(p)} onTentar={tentarDeNovo} toast={toast} onRepublicar={(p)=>setRepub(p)} voltarLote={voltarLote}/>
+      {lote&&isAdmin&&<IgAprovarLoteModal posts={postsLote} contaDe={contaDe} temAlerta={temAlerta} userName={userName} onClose={()=>setLote(false)} onAprovar={aprovarLote} inicial={loteEstado.current} onEstado={(e)=>{loteEstado.current=e;}} onAbrir={(p)=>{setLote(false);setVoltarLote(true);setEditor(p);}}/>}
       {repub&&<IgRepublicarModal post={repub} contas={contas} onClose={()=>setRepub(null)} onCriar={async(novo)=>{setRepub(null);setEditor(null);await salvarPost(novo,false);setEditor(novo);toast("🔁 Cópia criada — ajuste a data, aprove e agende. O post original continua igual.","ok",8000);}}/>}
       <IgPostarAgora open={!!postar} post={postar} postVivo={postar?ig.posts.find(x=>x.id===postar.id):null} conta={postar?contaDe(postar.contaId):null} onClose={()=>setPostar(null)} onPublicado={marcarPublicado} onPublicarSistema={publicarSistema} toast={toast}/>
       <IgContasModal isAdmin={isAdmin} open={contasOpen} onClose={()=>setContasOpen(false)} contas={contas} companies={companies} collaborators={collaborators} posts={ig.posts} onSalvar={salvarContas} toast={toast} metricas={metricas} onRelatorio={(id)=>{setContasOpen(false);setFConta(id);setView("relatorios");}}/>
@@ -15143,7 +15151,7 @@ function App(){
           })}
         </nav>
         <div className="sb-bottom" style={{padding:"10px 10px 14px",borderTop:"1px solid rgba(255,255,255,.06)"}}>
-          {!sideCol&&<div title="Versão do sistema publicada — confira se todos estão na mesma" style={{fontSize:9.5,color:"rgba(255,255,255,.35)",textAlign:"center",marginBottom:6}}>{window.__MDTEC_VERSAO||"v.00.1.5.2"}</div>}
+          {!sideCol&&<div title="Versão do sistema publicada — confira se todos estão na mesma" style={{fontSize:9.5,color:"rgba(255,255,255,.35)",textAlign:"center",marginBottom:6}}>{window.__MDTEC_VERSAO||"v.00.1.5.3"}</div>}
           {/* Usuário logado */}
           {!sideCol&&(
             <div style={{display:"flex",alignItems:"center",gap:8,padding:"8px 10px",borderRadius:9,background:"rgba(255,255,255,.04)",marginBottom:8}}>

@@ -1,17 +1,6 @@
 {
-  "name": "mdtec-gestao",
-  "version": "3.0.0",
+  "name": "menu",
   "private": true,
-  "description": "MdTec Gestão — sistema de gestão de tarefas (React via CDN + Supabase), publicado na Vercel",
-  "type": "module",
-  "scripts": {
-    "build": "node build.mjs"
-  },
-  "devDependencies": {
-    "@babel/core": "7.26.0",
-    "@babel/preset-react": "7.26.3"
-  },
-  "engines": {
-    "node": ">=18"
-  }
+  "scripts": { "dev": "wrangler dev", "deploy": "wrangler deploy" },
+  "devDependencies": { "wrangler": "^4.40.0" }
 }
